@@ -567,7 +567,7 @@ async function loadState(withSettings = false) {
 }
 async function refreshLive() {
   if(refreshInFlight||!state||document.hidden)return;refreshInFlight=true;
-  try {state=normalizeState(await api('GET','state'));renderStateStatus();renderProviders(true);renderAutoPersonas();recoverJob();if(tab==='diagnostics')await loadDiagnostics();if(tab==='diary')await loadDiary();if(tab==='today'){await refreshEffectiveDay();await loadIncidents();}}
+  try {state=normalizeState(await api('GET','state',{light:1}));renderStateStatus();renderProviders(true);renderAutoPersonas();recoverJob();if(tab==='diagnostics')await loadDiagnostics();if(tab==='diary')await loadDiary();if(tab==='today'){await refreshEffectiveDay();await loadIncidents();}}
   catch(error){$('last-updated').textContent=`自动同步失败 · ${error.message || '连接中断'}`;}
   finally {refreshInFlight=false;}
 }

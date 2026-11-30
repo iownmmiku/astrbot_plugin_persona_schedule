@@ -115,6 +115,39 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.generator.profile.await_count, 1)
         self.assertNotIn('fixture-secret', json.dumps(self.plugin.store.data['logs']))
 
+    async def test_repeated_auto_failures_back_off_and_success_resets(self):
+        self.plugin.store.settings['auto_schedule_personas'] = ['traveler']
+        self.plugin.generator.profile = AsyncMock(side_effect=RuntimeError('fixture'))
+        delays = []
+        for _ in range(5):
+            self.plugin.failures.pop('plan:traveler', None)
+            started = time.time()
+            await self.plugin.tick()
+            await self.drain()
+            delays.append(round((self.plugin.failures['plan:traveler'] - started) / 60))
+        self.assertEqual(delays, [5, 15, 60, 360, 360])
+        self.assertIn('已连续失败 5 次', self.plugin.store.data['logs'][-1]['message'])
+        self.plugin._clear_failures()
+        self.assertEqual(self.plugin.failure_streaks, {})
+
+    async def test_busy_tick_does_not_rewrite_unchanged_due(self):
+        day = await self.prepare()
+        for row in day['slots']:
+            row['status'] = 'busy'
+        self.plugin.store.save()
+        self.plugin.store.enqueue(UMO, '', self.persona['key'], 'u', 'hi', time.time(), time.time() + 60, 'busy')
+        session = {'umo': UMO, 'platform': 'test', 'persona_id': 'traveler', 'cid': ''}
+        self.plugin.store.data['sessions'][UMO] = session
+        with patch.object(self.plugin, 'environment', AsyncMock(return_value={
+                'umo': UMO, 'cid': '', 'persona': self.persona, 'conversation': None, 'platform': 'test'})):
+            await self.plugin._session_tick(UMO, session)
+            due = self.plugin.store.data['queues'][UMO]['due']
+            self.assertGreater(due, time.time() + 120)  # moved to the busy slot's end
+            before = self.plugin.store.storage_metrics()['save_count']
+            await self.plugin._session_tick(UMO, session)
+            await self.plugin._session_tick(UMO, session)
+        self.assertEqual(self.plugin.store.storage_metrics()['save_count'], before)
+
     async def test_disabling_auto_during_generation_discards_uncommitted_plan(self):
         await self.prepare()
         record = self.plugin.store.data['personas']['traveler']

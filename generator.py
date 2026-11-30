@@ -210,7 +210,7 @@ class Generator:
         provider = await self.context.get_using_provider_async()
         if not provider:
             raise ValueError("请先在 AstrBot 配置聊天模型，或在插件设置中选择模型")
-        return provider.meta().id
+        return field(await provider_meta(provider), "id")
 
     async def generate(self, system, payload, umo="", *, contexts=None, purpose="schedule", before_generate=None, retry=False):
         async def invoke(provider_id):

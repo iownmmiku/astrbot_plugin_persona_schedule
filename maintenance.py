@@ -126,5 +126,5 @@ class MaintenanceMixin:
                     row["revision"] = max(row.get("revision", 0), current.get(kind, {}).get(key, {}).get("revision", 0)) + 1
             snapshot_id = self._commit_edit(persona, current, restored, "import", clear_adjustments=True)
             self.import_previews.pop(token, None)
-        self.failures.clear()
+        self._clear_failures()
         return {"saved": True, "snapshot_id": snapshot_id, "edit_token": self._edit_token(persona)}

@@ -195,12 +195,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.data, before)
         self.assertEqual(self.ctx.calls, [])
 
-    async def test_failed_completion_statistics_do_not_repeat_model_result(self):
-        with patch.object(self.store, "save", side_effect=[None, OSError("full")]):
+    async def test_foreground_statistics_never_block_or_repeat_model_result(self):
+        # Foreground counters are deferred, so a failing disk cannot turn an
+        # accepted reply into an error or a second model call.
+        with patch.object(self.store, "save", side_effect=OSError("full")):
             result = await self.call("reply")
         self.assertTrue(result)
         self.assertEqual(len(self.ctx.calls), 1)
-        self.assertEqual(self.runtime.snapshot()["statistics_error"], "OSError")
+        self.assertTrue(self.store._dirty)
+        self.assertEqual(self.runtime.snapshot()["today"]["purposes"]["reply"]["success"], 1)
 
     async def test_statistics_keep_at_most_thirty_dates(self):
         for number in range(1, 32):

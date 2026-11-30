@@ -23,7 +23,7 @@ from .generator import Generator
 from .commands import is_command_event
 from .adaptive import adjustment_summary
 from .interaction import InteractionMixin
-from .recurrence import apply_recurrences
+from .recurrence import apply_recurrences, is_recurring_event
 from .diary_context import add_material, bind_initial_material, chat_enabled, material_summary, prune_materials, select_materials
 from .workbench import WorkbenchMixin, _record_for_edit
 from .maintenance import MaintenanceMixin
@@ -33,10 +33,13 @@ from .model_runtime import BudgetExceeded
 
 GENERATED_DAY_CACHE = 45      # generated (non-manual) day plans kept per persona
 LOCKED_DAY_ARCHIVE = 90       # date-specific lock archives kept per persona
-FAILURE_RETRY_SECONDS = 300   # backoff after a failed automatic task
+FAILURE_RETRY_SECONDS = 300   # backoff after a failed task
+# Automatic plan/diary tasks back off further on each consecutive failure so a
+# persistently failing model is not called every five minutes for days.
+AUTOMATIC_BACKOFF_SECONDS = (300, 900, 3600, 6 * 3600)
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.9")
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.10")
 class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -77,6 +80,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
         # This optional outer gate also supports isolated cancellation tests.
         self.generation_slots = nullcontext()
         self.failures = {}
+        self.failure_streaks = {}
         self.closing = False
         self.worker = None
         self.last_tick, self.worker_error = 0, ""
@@ -231,8 +235,10 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
                 year = str(date.fromisoformat(requested_day).year)
                 calendar = cached.get("calendars", {}).get(year)
                 schedule = cached.get("days", {}).get(requested_day)
+                rules = cached.get("recurrences", [])
                 if (calendar is not None and schedule is not None
-                        and apply_recurrences(calendar, cached.get("recurrences", []), int(year)) == calendar):
+                        and (not rules and not any(is_recurring_event(row) for row in calendar.get("events", []))
+                             or apply_recurrences(calendar, rules, int(year)) == calendar)):
                     return profile, calendar, self.effective_schedule(persona, schedule)
         async with self._lock(self.persona_locks, persona["id"]):
             if inactive():
@@ -395,6 +401,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
             result = await self.ensure(persona, session.get("umo", ""), automatic=True)
             if result:
                 self.store.log(f"已主动生成 {pid} 的 {result[2]['date']} 日程")
+            self.failure_streaks.pop("plan:" + pid, None)
         except Exception as exc:
             self._report_failure("plan:" + pid, exc)
 
@@ -590,6 +597,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
             persona = await self._persona(pid)
             session = next((s for s in self.store.data["sessions"].values() if s["persona_id"] == pid), {})
             await self.ensure_diary(persona, day, session.get("umo", ""), automatic=True)
+            self.failure_streaks.pop(f"diary:{pid}:{day}", None)
         except Exception as exc:
             self._report_failure(f"diary:{pid}:{day}", exc)
 
@@ -617,14 +625,22 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
         # Provider exceptions may contain credentials; expose only the type.
         now = time.time()
         if self.failures.get(key, 0) < now:
-            self.failures[key] = now + FAILURE_RETRY_SECONDS
+            delay = FAILURE_RETRY_SECONDS
+            if key.startswith(("plan:", "diary:")) and not isinstance(exc, BudgetExceeded):
+                streak = self.failure_streaks.get(key, 0) + 1
+                self.failure_streaks[key] = streak
+                delay = AUTOMATIC_BACKOFF_SECONDS[min(streak, len(AUTOMATIC_BACKOFF_SECONDS)) - 1]
+            self.failures[key] = now + delay
             operation = "日记归档" if key.startswith("diary:") else "主动日程生成" if key.startswith("plan:") else "日程处理"
             if isinstance(exc, BudgetExceeded):
                 local = datetime.fromtimestamp(now, ZoneInfo(self.store.settings["timezone"]))
                 self.failures[key] = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
                 message = f"{operation}已跳过：今日后台模型预算已用完，保留现有安排，次日再检查"
             else:
-                message = f"{operation}失败（{type(exc).__name__}），5 分钟后重试；请检查模型和配置"
+                wait = f"{delay // 3600} 小时" if delay >= 3600 else f"{delay // 60} 分钟"
+                streak = self.failure_streaks.get(key)
+                repeat = f"已连续失败 {streak} 次，" if streak and streak > 1 else ""
+                message = f"{operation}失败（{type(exc).__name__}），{repeat}{wait}后重试；请检查模型和配置"
             self.store.log(message, defer=True)
             # Only the raise site is logged; exception text may hold credentials.
             frames = traceback.extract_tb(exc.__traceback__)
@@ -856,6 +872,11 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
                 # Lock is acquired by this coroutine before the next tick.
                 self._spawn(self._session_tick(umo, session), "schedule-session-" + digest(umo))
 
+    def _clear_failures(self):
+        """A settings change or manual action retries everything promptly."""
+        self.failures.clear()
+        self.failure_streaks.clear()
+
     def _prune_runtime(self, now):
         """Drop idle in-memory bookkeeping so long-running bots do not grow it."""
         for mapping in (self.persona_locks, self.session_locks, self.interaction_locks, self.diary_locks):
@@ -920,8 +941,11 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
                 slot, end = slot_at(schedule, now)
                 slot = self._effective_slot(env, schedule, slot, now)
                 if slot["status"] == "busy":
-                    queue["due"] = end
-                    self.store.save()
+                    # The busy slot's end stays the same for its whole span;
+                    # only persist when it actually moves.
+                    if queue["due"] != end:
+                        queue["due"] = end
+                        self.store.save()
                     return
                 if slot["status"] == "free":
                     queue["due"] = min(queue["due"], time.time())

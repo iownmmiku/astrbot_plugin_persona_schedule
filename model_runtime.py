@@ -164,9 +164,13 @@ class ModelRuntime:
             if background:
                 daily["background_calls"] += 1
             try:
-                # Reserve budget durably before entering the provider. A crash
-                # may leave an unfinished count, but cannot reset spent quota.
-                self.store.save()
+                # Reserve background budget durably before entering the
+                # provider. A crash may leave an unfinished count, but cannot
+                # reset spent quota. Foreground counts are statistics only.
+                if background:
+                    self.store.save()
+                else:
+                    self.store.save_soon()
             except Exception:
                 # Preserve other in-flight requests' dictionary identities.
                 if purpose_existed:
@@ -201,7 +205,8 @@ class ModelRuntime:
                 return response
             finally:
                 row["duration_seconds"] += max(0, time.monotonic() - start)
-                self._save_metrics()
+                # Outcome counters are statistics; the next flush persists them.
+                self.store.save_soon()
 
     def snapshot(self):
         day = self._date()

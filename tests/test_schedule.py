@@ -524,6 +524,21 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret-test-only",json.dumps(result))
         self.assertEqual(self.plugin.store.settings["tavily_api_key"],"secret-test-only")
 
+    async def test_light_state_refresh_reuses_listings_but_keeps_live_queue(self):
+        calls=[]
+        original=self.ctx.persona_manager.get_all_personas
+        async def counted():
+            calls.append(1)
+            return await original()
+        self.ctx.persona_manager.get_all_personas=counted
+        await self.plugin.web_state({})
+        self.plugin.store.enqueue(UMO,"",self.persona["key"],"u","hi",time.time(),time.time()+60,"busy")
+        light=await self.plugin.web_state({"light":"1"})
+        self.assertEqual(len(calls),1)
+        self.assertEqual([q["umo"] for q in light["queues"]],[UMO])
+        await self.plugin.web_state({})
+        self.assertEqual(len(calls),2)
+
     async def test_registered_web_routes_use_plugin_prefix(self):
         self.assertEqual({r[0].rsplit('/',1)[-1] for r in self.ctx.routes},
                          {'state','settings','detail','generate','job','save','queue','providers','diagnostics','diary',

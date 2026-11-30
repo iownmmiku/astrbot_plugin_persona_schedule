@@ -151,7 +151,7 @@ class WorkbenchMixin:
             # Restored source data must not inherit an exception from the edit
             # which was just undone, including a restored matching revision.
             undo_id = self._commit_edit(persona, current, restored, "restore", entry.get("date", ""), clear_adjustments=True)
-        self.failures.clear()
+        self._clear_failures()
         return {"saved": True, "restored_id": snapshot_id, "snapshot_id": undo_id, "edit_token": self._edit_token(persona)}
 
     async def web_preview(self, payload):

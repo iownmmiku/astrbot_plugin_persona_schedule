@@ -20,6 +20,9 @@ from .recurrence import apply_recurrences, expand_rules, validate_rules
 from .workbench import _record_for_edit
 
 
+STATE_CACHE_SECONDS = 120  # reuse of listings for background state refreshes
+
+
 class _MainDatetime:
     """Resolve ``datetime`` from main at call time, so clock patches apply."""
 
@@ -186,24 +189,41 @@ class WebMixin:
                 "sessions": rows, "truncated": len(sessions) > 50, "checked_at": time.time(),
                 "integration_mode": "live" if type(self.context).__module__.startswith("astrbot.") else "unknown"}
 
-    async def web_state(self, payload):
+    async def _state_sources(self, light):
+        """Persona, conversation and provider listings change rarely but are
+        the costly part of the state call. Background refreshes (``light``)
+        reuse them for a short time; first load and manual refresh fetch all."""
+        cache = getattr(self, "_state_cache", None)
+        if light and cache and time.monotonic() - cache["at"] < STATE_CACHE_SECONDS:
+            return cache
         personas = await maybe_await(self.context.persona_manager.get_all_personas())
         personas = [self._persona_data(p) for p in personas]
-        options = []
-        for persona in personas:
-            record = self.store.data["personas"].get(persona["id"], {})
-            options.append({"id": persona["id"], "ready": record.get("key") == persona["key"] and bool(record.get("profile"))})
-        sessions = dict(self.store.data["sessions"])
         manager = self.context.conversation_manager
         getter = getattr(manager, "get_filtered_conversations", None)
         if getter:
             convs, _ = await maybe_await(getter(page=1, page_size=500, include_history=False))
         else:
             convs = await maybe_await(manager.get_conversations())
+        conversations = {}
         for conv in convs:
             umo = str(field(conv, "user_id", ""))
-            if umo.count(":") >= 2 and umo not in sessions:
-                sessions[umo] = {"umo": umo, "title": field(conv, "title") or umo, "persona_id": field(conv, "persona_id") or "", "cid": field(conv, "cid"), "platform": ""}
+            if umo.count(":") >= 2:
+                conversations[umo] = {"umo": umo, "title": field(conv, "title") or umo, "persona_id": field(conv, "persona_id") or "", "cid": field(conv, "cid"), "platform": ""}
+        cache = {"at": time.monotonic(), "personas": personas, "conversations": conversations,
+                 "providers": await self._providers()}
+        self._state_cache = cache
+        return cache
+
+    async def web_state(self, payload):
+        sources = await self._state_sources(str(payload.get("light", "")).lower() in {"1", "true"})
+        personas = sources["personas"]
+        options = []
+        for persona in personas:
+            record = self.store.data["personas"].get(persona["id"], {})
+            options.append({"id": persona["id"], "ready": record.get("key") == persona["key"] and bool(record.get("profile"))})
+        sessions = dict(self.store.data["sessions"])
+        for umo, row in sources["conversations"].items():
+            sessions.setdefault(umo, dict(row))
         settings = copy.deepcopy(self.store.settings)
         settings["has_tavily_api_key"] = bool(settings.pop("tavily_api_key"))
         queues = [{"umo": u, "count": len(q["messages"]), "dropped": q["dropped"], "expired": q.get("expired", 0), "due": q["due"],
@@ -214,7 +234,7 @@ class WebMixin:
                 "model_runtime": self.generator.runtime.snapshot(), "storage_metrics": self.store.storage_metrics(),
                 "adaptation_log": [{k: v for k, v in row.items() if k not in {"persona_key", "source_slot"}}
                                    for row in self.store.data["adaptation_log"][-60:]],
-                "providers": await self._providers(), "queues": queues, "logs": self.store.data["logs"][-30:],
+                "providers": sources["providers"], "queues": queues, "logs": self.store.data["logs"][-30:],
                 "expired_messages": self.store.data.get("expired_messages", 0), "jobs": list(self.jobs.values()),
                 "runtime": {"worker": self._worker_status(), "checked_at": time.time(),
                             "personas": {item["id"]: self._persona_runtime(item["id"], item["key"]) for item in personas}}}
@@ -243,7 +263,7 @@ class WebMixin:
             for pid, record in self.store.data["personas"].items():
                 self._cancel_persona_incidents({"id": pid, "key": record["key"]}, "突发功能已关闭", persist=False)
         self.store.save()
-        self.failures.clear()
+        self._clear_failures()
         self.store.log("已保存插件设置")
         return {"saved": True}
 
@@ -325,7 +345,7 @@ class WebMixin:
                 else:
                     await self.ensure(persona, session.get("umo", ""), day, force=force, progress=progress)
                 self._update_job(job, "done", 100, "生成完成", status="done")
-                self.failures.clear()
+                self._clear_failures()
             except asyncio.CancelledError:
                 self._update_job(job, "interrupted", job["progress"], "生成任务已中断；原日程仍保留，请重新生成", status="failed")
                 raise
@@ -348,7 +368,10 @@ class WebMixin:
         job.update(stage=stage, progress=progress, message=message, updated_at=time.time())
         if status:
             job["status"] = status
-        self.store.save()
+            self.store.save()
+        else:
+            # Progress ticks are shown from memory; status changes persist.
+            self.store.save_soon()
 
     async def web_job(self, payload):
         job = self.jobs.get(str(payload.get("id", "")))
@@ -404,7 +427,7 @@ class WebMixin:
             else:
                 raise ValueError("保存类型无效")
             snapshot_id = self._commit_edit(persona, original, record, kind, str(payload.get("date", "")))
-        self.failures.clear()
+        self._clear_failures()
         return {"saved": True, "snapshot_id": snapshot_id, "edit_token": self._edit_token(persona)}
 
     async def web_recurrences(self, payload):
@@ -463,7 +486,7 @@ class WebMixin:
             # An invalidated generated day may later restart its revision at
             # one. Never allow an old exception to survive a changed rule set.
             snapshot_id = self._commit_edit(persona, previous, record, "recurrences", clear_adjustments=True)
-        self.failures.clear()
+        self._clear_failures()
         return {"saved": True, "count": len(rules), "snapshot_id": snapshot_id, "edit_token": self._edit_token(persona)}
 
     async def web_queue(self, payload):

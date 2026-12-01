@@ -29,6 +29,7 @@ from .workbench import WorkbenchMixin, _record_for_edit
 from .maintenance import MaintenanceMixin
 from .incidents import IncidentMixin
 from .web import WebMixin
+from .proactive import ProactiveMixin
 from .model_runtime import BudgetExceeded
 
 GENERATED_DAY_CACHE = 45      # generated (non-manual) day plans kept per persona
@@ -39,8 +40,8 @@ FAILURE_RETRY_SECONDS = 300   # backoff after a failed task
 AUTOMATIC_BACKOFF_SECONDS = (300, 900, 3600, 6 * 3600)
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.10")
-class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.11")
+class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.context, self.config = context, config
@@ -81,6 +82,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
         self.generation_slots = nullcontext()
         self.failures = {}
         self.failure_streaks = {}
+        self.glances = {}
         self.closing = False
         self.worker = None
         self.last_tick, self.worker_error = 0, ""
@@ -681,6 +683,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
             slot, end = slot_at(schedule, now)
             slot = self._effective_slot(env, schedule, slot, now)
             queue = self.store.data["queues"].get(umo)
+            slot = self._maybe_glance(event, env, schedule, slot, queue)
             if slot["status"] == "free" and queue is None:
                 event.set_extra(NAME + ":checked_context", {"umo": umo, "cid": env["cid"],
                     "persona_id": env["persona"]["id"], "persona_key": env["persona"]["key"]})
@@ -691,6 +694,27 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
             self._report_failure(umo, exc)
             # A missing model/bad profile must not accidentally silence a bot.
             return None
+
+    def _maybe_glance(self, event, env, schedule, slot, queue):
+        """While busy, occasionally let one message through for a short reply.
+
+        The draw happens once per message and at most once per busy slot and
+        session; earlier queued messages keep waiting for the batch reply.
+        """
+        if slot["status"] != "busy" or queue or slot.get("locked"):
+            return slot
+        token = f'{schedule["date"]}|{slot["start"]}|{slot["title"]}'
+        decided = event.get_extra(NAME + ":glance", None)
+        if decided is None:
+            chance = self.store.settings.get("busy_reply_probability", 0)
+            lucky = chance > 0 and self.glances.get(env["umo"]) != token and random.random() < chance
+            decided = token if lucky else ""
+            event.set_extra(NAME + ":glance", decided)
+            if lucky:
+                self.glances[env["umo"]] = token
+        if decided != token:
+            return slot
+        return {**slot, "status": "free", "glance": True}
 
     def _queue_schedule_message(self, event, env, slot, end):
         if slot["status"] == "busy":
@@ -823,6 +847,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
             return
         slot, end = slot_at(schedule, now)
         slot = self._effective_slot(env, schedule, slot, now)
+        slot = self._maybe_glance(event, env, schedule, slot, self.store.data["queues"].get(env["umo"]))
         if slot["status"] != "free" or self.store.data["queues"].get(env["umo"]):
             clear_request()
             self._queue_schedule_message(event, env, slot, end)
@@ -864,6 +889,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
             return
         self._schedule_plans(now)
         self._schedule_diaries(now)
+        self._schedule_proactive(now)
         for umo, session in list(self.store.data["sessions"].items()):
             if not allowed(self.store.settings, umo) or self.failures.get(umo, 0) > now:
                 continue
@@ -885,7 +911,7 @@ class PersonaSchedule(WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin,
                     del mapping[key]
         for key in [k for k, until in self.failures.items() if until <= now]:
             del self.failures[key]
-        for tasks in (self.plan_tasks, self.diary_tasks):
+        for tasks in (self.plan_tasks, self.diary_tasks, self.__dict__.get("proactive_tasks", {})):
             for key in [k for k, task in tasks.items() if task.done()]:
                 del tasks[key]
 

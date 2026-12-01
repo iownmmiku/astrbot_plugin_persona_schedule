@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from astrbot.api import logger
 
 from .adaptive import policy_kind
-from .core import digest, minute, text, validate_slots
+from .core import digest, minute, prompt_extra, text, validate_slots
 
 
 OPEN_STATES = {"pending", "generating", "active"}
@@ -32,8 +32,25 @@ category: errand/help/work_issue/travel/household/world_event。title 简短，n
 """
 
 
-def lottery_id(persona, day):
-    return digest([persona["id"], persona["key"], day])
+def lottery_id(persona, day, index=0):
+    # The first draw keeps the original identifier so existing records match.
+    return digest([persona["id"], persona["key"], day] + ([index] if index else []))
+
+
+def incident_rules(settings):
+    """Admin-adjustable bounds: (min minutes, max minutes, categories)."""
+    low = int(settings.get("incident_min_minutes", 15))
+    high = int(settings.get("incident_max_minutes", 60))
+    categories = list(settings.get("incident_categories") or sorted(CATEGORIES))
+    return low, high, categories
+
+
+def incident_prompt(settings):
+    low, high, categories = incident_rules(settings)
+    prompt = INCIDENT_PROMPT.replace("duration_minutes 为 15～60 的整数", f"duration_minutes 为 {low}～{high} 的整数")
+    prompt = prompt.replace("category: errand/help/work_issue/travel/household/world_event。",
+                            "category 只能从以下选择：" + " / ".join(categories) + "。")
+    return prompt
 
 
 def probability(value):
@@ -54,19 +71,19 @@ def _local_instant(day, value, zone):
     return local.timestamp()
 
 
-def _fitting_end(day, start_minute, duration, boundary, zone):
+def _fitting_end(day, start_minute, duration, boundary, zone, minimum=15):
     """Minute-based plans cannot represent a repeated/missing local clock hour."""
     start = _local_instant(day, start_minute, zone)
     if start is None:
         return None
-    for length in range(duration, 14, -1):
+    for length in range(duration, minimum - 1, -1):
         end = _local_instant(day, start_minute + length, zone)
         if end is not None and end <= boundary and end - start == length * 60:
             return end
     return None
 
 
-def eligible_slots(schedule, now):
+def eligible_slots(schedule, now, minimum=15):
     """Return future minute choices, excluding fixed duties and imaginary times."""
     zone = ZoneInfo(schedule["timezone"])
     local = datetime.fromtimestamp(now, zone)
@@ -80,15 +97,15 @@ def eligible_slots(schedule, now):
         start, end = max(minute(row["start"]), earliest), minute(row["end"], end=True)
         # A completed model response starts at the next whole minute, leaving
         # at least fifteen minutes. Late responses are checked again on commit.
-        for value in range(start, end - 15):
+        for value in range(start, end - minimum):
             instant = _local_instant(schedule["date"], value, zone)
             boundary = _local_instant(schedule["date"], end, zone)
-            if instant is not None and boundary is not None and instant > now and boundary - instant >= 16 * 60:
+            if instant is not None and boundary is not None and instant > now and boundary - instant >= (minimum + 1) * 60:
                 choices.append((instant, boundary, row))
     return choices
 
 
-def validate_incident(value, recent=()):
+def validate_incident(value, recent=(), rules=(15, 60, None)):
     if not isinstance(value, dict) or type(value.get("suitable")) is not bool:
         raise ValueError("突发事件需要明确 suitable")
     reason = text(value.get("reason", ""), 400)
@@ -100,7 +117,9 @@ def validate_incident(value, recent=()):
     if not title or not note:
         raise ValueError("突发事件需要名称和具体情境")
     status, duration, category = value.get("status"), value.get("duration_minutes"), value.get("category")
-    if status not in {"busy", "slow"} or type(duration) is not int or not 15 <= duration <= 60 or category not in CATEGORIES:
+    low, high, categories = rules
+    allowed_categories = set(categories) if categories else CATEGORIES
+    if status not in {"busy", "slow"} or type(duration) is not int or not low <= duration <= high or category not in allowed_categories:
         raise ValueError("突发状态、类型或持续时间无效")
     normalized = "".join(title.casefold().split())
     if any(normalized == "".join(str(row.get("title", "")).casefold().split()) for row in recent):
@@ -245,19 +264,34 @@ class IncidentMixin:
             day = datetime.fromtimestamp(now, zone).date().isoformat()
             if day not in record.get("days", {}):
                 continue
-            key = lottery_id({"id": pid, "key": record["key"]}, day)
-            entry = self.store.data.get("incidents", {}).get(key)
-            if entry is not None and not (entry["status"] == "pending" and entry["trigger_at"] <= now):
+            index = self._next_draw(pid, record, day, now)
+            if index is None:
                 continue
             task = self.incident_tasks.get(pid)
             if task is None or task.done():
-                self.incident_tasks[pid] = self._spawn(self._incident_tick(pid, day, now), "schedule-incident-" + digest(pid))
+                self.incident_tasks[pid] = self._spawn(self._incident_tick(pid, day, now, index), "schedule-incident-" + digest(pid))
 
-    async def _incident_tick(self, pid, day, now):
+    def _next_draw(self, pid, record, day, now):
+        """Draws happen in order: the next one only after the previous ended."""
+        limit = int(self.store.settings.get("incident_daily_max", 1))
+        entries = self.store.data.get("incidents", {})
+        for index in range(limit):
+            entry = entries.get(lottery_id({"id": pid, "key": record["key"]}, day, index))
+            if entry is None:
+                return index
+            if entry["status"] == "pending":
+                return index if entry["trigger_at"] <= now else None
+            if entry["status"] in OPEN_STATES:
+                return None
+            if entry.get("started_at") is not None and now < entry.get("actual_end", entry.get("ends_at", 0)):
+                return None
+        return None
+
+    async def _incident_tick(self, pid, day, now, index=0):
         identifier = None
         try:
             persona = await self._persona(pid)
-            identifier = lottery_id(persona, day)
+            identifier = lottery_id(persona, day, index)
             async with self._lock(self.persona_locks, pid):
                 await self._require_current_persona(persona)
                 now = max(now, self._incident_now())
@@ -273,8 +307,8 @@ class IncidentMixin:
                 entry = self.store.data.get("incidents", {}).get(identifier)
                 if entry is None:
                     p = probability(self.store.settings.get("incident_probability", 0.2))
-                    choices = eligible_slots(base, now)
-                    entry = {"id": identifier, "persona_id": pid, "persona_key": persona["key"], "date": day,
+                    choices = eligible_slots(base, now, incident_rules(self.store.settings)[0])
+                    entry = {"id": identifier, "index": index, "persona_id": pid, "persona_key": persona["key"], "date": day,
                              "timezone": base["timezone"], "probability": p, "draw": None,
                              "status": "skipped", "reason": "没有剩余的可调整时段", "created_at": now,
                              "updated_at": now, "source_fingerprint": digest(base),
@@ -339,8 +373,9 @@ class IncidentMixin:
         # Infrastructure supplies the shared priority/budget scope. This is a
         # background task and never uses another conversation's chat history.
         with self.generator.task_scope("incident", background=True):
-            value = await self.generator.structured(INCIDENT_PROMPT, payload,
-                lambda obj: validate_incident(obj, recent), purpose="incident", before_generate=guard)
+            rules = incident_rules(self.store.settings)
+            value = await self.generator.structured(incident_prompt(self.store.settings) + prompt_extra(self.store.settings, "incident"), payload,
+                lambda obj: validate_incident(obj, recent, rules), purpose="incident", before_generate=guard)
         async with self._lock(self.persona_locks, persona["id"]):
             await guard()
             now = self._incident_now()
@@ -349,7 +384,7 @@ class IncidentMixin:
             start_minute = local.hour * 60 + local.minute + 1
             started = _local_instant(entry["date"], start_minute, zone)
             current = self.store.data["incidents"][entry["id"]]
-            end = (_fitting_end(entry["date"], start_minute, value["duration_minutes"], entry["window_end"], zone)
+            end = (_fitting_end(entry["date"], start_minute, value["duration_minutes"], entry["window_end"], zone, rules[0])
                    if value["suitable"] else None)
             if (not value["suitable"] or started is None or local.date().isoformat() != entry["date"] or end is None):
                 reason = value["reason"] if not value["suitable"] else "模型完成时已无足够可调整时间，保留原安排"
@@ -394,15 +429,16 @@ class IncidentMixin:
         if not base or base.get("locked") or base.get("status") not in {"free", "slow"} or policy_kind(base) in {"fixed", "sleep"}:
             raise ValueError("此时段不能插入突发情况；请选择未锁定的可调整空闲或半忙时段")
         duration, status = request.get("duration_minutes", 30), request.get("status", "busy")
-        if type(duration) is not int or not 15 <= duration <= 60 or status not in {"busy", "slow"}:
-            raise ValueError("模拟突发应为忙碌或半忙，持续 15～60 分钟")
+        low, high, _ = incident_rules(self.store.settings)
+        if type(duration) is not int or not low <= duration <= high or status not in {"busy", "slow"}:
+            raise ValueError(f"模拟突发应为忙碌或半忙，持续 {low}～{high} 分钟")
         title = text(request.get("title", "模拟临时事项"), 120)
         if not title:
             raise ValueError("请填写模拟事件名称")
         boundary = _local_instant(schedule["date"], minute(base["end"], end=True), local.tzinfo)
-        end = _fitting_end(schedule["date"], value, duration, boundary, local.tzinfo) if boundary else None
+        end = _fitting_end(schedule["date"], value, duration, boundary, local.tzinfo, low) if boundary else None
         if end is None:
-            raise ValueError("此时段剩余不足 15 分钟，请选择其他模拟时间")
+            raise ValueError(f"此时段剩余不足 {low} 分钟，请选择其他模拟时间")
         row = {"id": "preview:" + digest([persona["key"], schedule["date"], timestamp, request]),
                "persona_id": persona["id"], "persona_key": persona["key"], "date": schedule["date"],
                "timezone": schedule["timezone"], "status": "active", "reason": "只读情景模拟，未修改实际日程",

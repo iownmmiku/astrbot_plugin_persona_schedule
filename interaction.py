@@ -198,6 +198,8 @@ class InteractionMixin:
     def _life_context(self, env, schedule, slot, now, *, notice_reservation=None):
         data = {"date": schedule["date"], "summary": schedule["summary"], "activity": slot, "events": schedule["events"]}
         instruction = "保持人设，安排可自然影响聊天，不必每条消息都报告日程。"
+        if slot.get("glance"):
+            instruction += "角色正忙于这项安排，只是抽空看了一眼手机：用一两句很短的话回应，可自然说明正在忙、稍后再聊，不展开长对话。"
         if slot.get("adaptive"):
             instruction += "当前是有限的联系调整；继续回应用户，睡前带些自然倦意，不要突然宣布已经睡着。不能承诺无限陪聊，调整截止后恢复原安排。"
         pending = self.adjustments.get(env["umo"], {})

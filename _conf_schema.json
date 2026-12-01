@@ -218,5 +218,83 @@
     "type": "int",
     "default": 5,
     "hint": "0～120；当地日期结束后等待这段时间再自动写日记，手动生成不受影响。"
+  },
+  "busy_reply_probability": {
+    "description": "忙碌时偶尔回复的概率",
+    "type": "float",
+    "default": 0.0,
+    "hint": "0～1；忙碌时收到消息按此概率简短回一两句，每个忙碌时段每个对话最多一次。0 为一律稍后补回。"
+  },
+  "incident_daily_max": {
+    "description": "突发每天最多次数",
+    "type": "int",
+    "default": 1,
+    "hint": "1～5；上一次结束后才抽下一次签，每次按突发概率独立抽。"
+  },
+  "incident_min_minutes": {
+    "description": "突发最短持续（分钟）",
+    "type": "int",
+    "default": 15,
+    "hint": "5～240，不超过最长持续。"
+  },
+  "incident_max_minutes": {
+    "description": "突发最长持续（分钟）",
+    "type": "int",
+    "default": 60,
+    "hint": "5～240。"
+  },
+  "incident_categories": {
+    "description": "突发事件类别",
+    "type": "list",
+    "default": [],
+    "hint": "最多 20 个，每个不超过 20 字；留空使用内置类别（跑腿、帮忙、工作问题、出行、家务、世界观事件）。"
+  },
+  "proactive_enabled": {
+    "description": "角色主动找人",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。空闲时按日程主动给下方列出的会话发消息；会话也需在对话控制范围内。"
+  },
+  "proactive_sessions": {
+    "description": "主动消息会话（来源 ID）",
+    "type": "list",
+    "default": [],
+    "hint": "为空时不发送给任何会话。来源 ID 可通过 /日程会话 获取。"
+  },
+  "proactive_daily_max": {
+    "description": "每个会话每天最多主动消息数",
+    "type": "int",
+    "default": 2,
+    "hint": "1～10。"
+  },
+  "proactive_min_gap_minutes": {
+    "description": "主动消息最小间隔（分钟）",
+    "type": "int",
+    "default": 180,
+    "hint": "30～1440。"
+  },
+  "prompt_schedule": {
+    "description": "日程生成补充要求",
+    "type": "text",
+    "default": "",
+    "hint": "接在内置要求之后，最多 2000 字。"
+  },
+  "prompt_diary": {
+    "description": "日记补充要求",
+    "type": "text",
+    "default": "",
+    "hint": "接在内置要求之后，最多 2000 字。"
+  },
+  "prompt_reply": {
+    "description": "补回与主动消息补充要求",
+    "type": "text",
+    "default": "",
+    "hint": "接在内置要求之后，最多 2000 字。"
+  },
+  "prompt_incident": {
+    "description": "突发事件补充要求",
+    "type": "text",
+    "default": "",
+    "hint": "接在内置要求之后，最多 2000 字。"
   }
 }

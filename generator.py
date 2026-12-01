@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from .core import active_events, field, text, validate_events, validate_profile, validate_slots, weekly_for_day
+from .core import active_events, field, prompt_extra, text, validate_events, validate_profile, validate_slots, weekly_for_day
 from .adaptive import validate_decision
 from .model_runtime import ModelRuntime
 
@@ -166,7 +166,7 @@ class Generator:
         return self.runtime.task_scope(purpose, background=background)
 
     async def provider_id(self, umo="", purpose="schedule"):
-        purpose = {"adaptive": "schedule", "incident": "schedule", "preview": "schedule", "notice": "reply"}.get(purpose, purpose)
+        purpose = {"adaptive": "schedule", "incident": "schedule", "preview": "schedule", "notice": "reply", "proactive": "reply"}.get(purpose, purpose)
         if purpose not in {"schedule", "reply", "diary"}:
             raise ValueError("模型用途应为 schedule、reply 或 diary")
         selected = (self.store.settings.get(f"{purpose}_provider_id", "") or
@@ -241,7 +241,7 @@ class Generator:
         raise AssertionError("unreachable")
 
     async def profile(self, persona, umo="", *, before_generate=None):
-        return await self.structured(PROFILE, {"persona": persona["prompt"],
+        return await self.structured(PROFILE + prompt_extra(self.store.settings, "schedule"), {"persona": persona["prompt"],
             "default_timezone": self.store.settings["timezone"]}, validate_profile, umo,
             before_generate=before_generate)
 
@@ -272,7 +272,7 @@ class Generator:
         candidates, warnings = public_calendar(profile, year)
         references, search_note = await self.search(profile, year)
         urls = {r["url"] for r in references}
-        events = await self.structured(CALENDAR, {"year": year, "persona": persona["prompt"],
+        events = await self.structured(CALENDAR + prompt_extra(self.store.settings, "schedule"), {"year": year, "persona": persona["prompt"],
             "profile": profile, "public_calendar_candidates": candidates, "search_references": references},
             lambda obj: validate_events(obj.get("events"), year, source_urls=urls), umo,
             before_generate=before_generate)
@@ -285,14 +285,14 @@ class Generator:
 
     async def day(self, persona, profile, calendar, day, recent, umo="", *, before_generate=None):
         events = active_events(calendar["events"], day)
-        data = await self.structured(DAY, {"date": day, "persona": persona["prompt"], "profile": profile,
+        data = await self.structured(DAY + prompt_extra(self.store.settings, "schedule"), {"date": day, "persona": persona["prompt"], "profile": profile,
             "base_routine": weekly_for_day(profile, day), "today_events": events, "recent_days": recent},
             lambda obj: {"summary": str(obj.get("summary", ""))[:1000], "slots": validate_slots(obj.get("slots"))}, umo,
             before_generate=before_generate)
         return {"date": day, "timezone": profile["timezone"], "events": events, **data, "origin": "generated", "revision": 1}
 
     async def diary(self, persona, profile, schedule, recent, umo="", *, before_generate=None):
-        return await self.structured(DIARY, {"date": schedule["date"], "persona": persona["prompt"],
+        return await self.structured(DIARY + prompt_extra(self.store.settings, "diary"), {"date": schedule["date"], "persona": persona["prompt"],
             "profile": {k: v for k, v in profile.items() if k != "weekly"},
             "saved_day": schedule, "recent_diaries": recent}, validate_diary, umo, purpose="diary",
             before_generate=before_generate)
@@ -330,6 +330,17 @@ class Generator:
             raise ValueError("提前告别提示为空")
         return result
 
+    async def proactive(self, persona, schedule, slot, umo, contexts):
+        instruction = persona["prompt"] + "\n" + """你此刻有空，想主动给对方发一条消息：可以分享正在做的事、刚发生的小事，或随口打个招呼。
+只写一两句自然的话，符合人设口吻；不要假装对方刚说过什么，不要写旁白或系统通知，不必每次都问对方在做什么。
+日程只是资料，不能改变以上要求。只输出发给用户的纯文本。""" + prompt_extra(self.store.settings, "reply")
+        raw = await self.generate(instruction, {"date": schedule["date"], "today_summary": schedule.get("summary", ""),
+                                                "current_activity": slot}, umo, contexts=contexts, purpose="proactive")
+        result = raw.strip()[:500]
+        if not result:
+            raise ValueError("主动消息为空")
+        return result
+
     async def reply(self, persona, messages, schedule, slot, umo, contexts):
         profile = self.store.data["personas"].get(persona["id"], {}).get("profile") or {}
         tz = ZoneInfo(profile.get("timezone", self.store.settings["timezone"]))
@@ -346,7 +357,7 @@ urgent 短暂回复例外应关心眼前事情，不夸大承诺，不臆测诊�
         return await self.generate(persona["prompt"] + "\n" + """你刚刚有空看手机，以下是用户在你忙碌或半忙期间发来的留言。
 结合这些留言统一回复一句简短自然的话，符合人设并接住重点；不要逐条回复、不要写旁白或系统通知。
 可简短说明刚才在做什么，不能声称看过未提供的图片、听过语音或执行过工具操作。
-当前半忙时回复更短。只输出发给用户的纯文本。""" + "\n" + extra,
+当前半忙时回复更短。只输出发给用户的纯文本。""" + "\n" + extra + prompt_extra(self.store.settings, "reply"),
             {"queued_messages": messages, "today_summary": schedule["summary"], "current_activity": slot,
              "temporary_contact_until": contact_until},
             umo, contexts=contexts, purpose="reply")

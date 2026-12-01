@@ -150,13 +150,28 @@ function readAdditionalSettings() {
   if($('incident-probability').value.trim()===''||!Number.isFinite(probability)||probability<0||probability>100)throw new Error('突发概率应为 0～100%。');
   if(!Number.isInteger(budget)||budget<0||budget>10000)throw new Error('后台调用上限应为 0～10000 的整数。');
   if(!Number.isInteger(delay)||delay<0||delay>120)throw new Error('日记归档缓冲应为 0～120 分钟。');
+  const num=(id,fallback)=>String($(id).value ?? '').trim()===''?fallback:Number($(id).value);
+  const busy=num('busy-reply-probability',0),dailyMax=num('incident-daily-max',1);
+  const minMinutes=num('incident-min-minutes',15),maxMinutes=num('incident-max-minutes',60);
+  const proactiveMax=num('proactive-daily-max',2),proactiveGap=num('proactive-min-gap-minutes',180);
+  const lines=id=>String($(id).value ?? '').split('\n').map(line=>line.trim()).filter(Boolean);
+  if(!Number.isFinite(busy)||busy<0||busy>100)throw new Error('忙碌时偶尔回复的概率应为 0～100%。');
+  if(!Number.isInteger(dailyMax)||dailyMax<1||dailyMax>5)throw new Error('突发每天最多次数应为 1～5。');
+  if(!Number.isInteger(minMinutes)||!Number.isInteger(maxMinutes)||minMinutes<5||maxMinutes>240||minMinutes>maxMinutes)throw new Error('突发持续时间应为 5～240 分钟，且最短不超过最长。');
+  if(!Number.isInteger(proactiveMax)||proactiveMax<1||proactiveMax>10)throw new Error('主动消息每天最多 1～10 条。');
+  if(!Number.isInteger(proactiveGap)||proactiveGap<30||proactiveGap>1440)throw new Error('主动消息间隔应为 30～1440 分钟。');
   return {incident_enabled:Boolean($('incident-enabled').checked),incident_probability:probability/100,
-    daily_background_call_limit:budget,diary_archive_delay_minutes:delay};
+    daily_background_call_limit:budget,diary_archive_delay_minutes:delay,
+    busy_reply_probability:busy/100,incident_daily_max:dailyMax,incident_min_minutes:minMinutes,incident_max_minutes:maxMinutes,
+    incident_categories:lines('incident-categories'),
+    proactive_enabled:Boolean($('proactive-enabled').checked),proactive_daily_max:proactiveMax,proactive_min_gap_minutes:proactiveGap,
+    proactive_sessions:lines('proactive-sessions'),
+    prompt_schedule:String($('prompt-schedule').value ?? ''),prompt_diary:String($('prompt-diary').value ?? ''),prompt_reply:String($('prompt-reply').value ?? ''),prompt_incident:String($('prompt-incident').value ?? '')};
 }
 function incidentPreviewPayload() {
   if(!$('preview-incident-enabled').checked)return null;
   const title=$('preview-incident-title').value.trim(),status=$('preview-incident-status').value,duration_minutes=Number($('preview-incident-duration').value);
-  if(!title||title.length>120||!['busy','slow'].includes(status)||!Number.isInteger(duration_minutes)||duration_minutes<15||duration_minutes>60)throw new Error('模拟突发需填写名称、忙碌或半忙状态，以及 15～60 分钟的时长。');
+  if(!title||title.length>120||!['busy','slow'].includes(status)||!Number.isInteger(duration_minutes)||duration_minutes<(state?.settings?.incident_min_minutes ?? 15)||duration_minutes>(state?.settings?.incident_max_minutes ?? 60))throw new Error(`模拟突发需填写名称、忙碌或半忙状态，以及 ${state?.settings?.incident_min_minutes ?? 15}～${state?.settings?.incident_max_minutes ?? 60} 分钟的时长。`);
   return {title,status,duration_minutes};
 }
 const incidentLabels={miss:'今日未抽中',missed:'今日未抽中',not_selected:'今日未抽中',pending:'等待触发',generating:'正在生成',active:'正在发生',ended:'已结束',cancelled:'已取消',skipped:'已跳过',disabled:'未启用'};
@@ -515,6 +530,16 @@ function renderSettings() {
   $('incident-probability').value=Number(s.incident_probability ?? .2)*100;
   $('background-call-limit').value=s.daily_background_call_limit ?? 0;
   $('diary-archive-delay').value=s.diary_archive_delay_minutes ?? 5;
+  $('busy-reply-probability').value=Math.round(Number(s.busy_reply_probability ?? 0)*100);
+  $('incident-daily-max').value=s.incident_daily_max ?? 1;
+  $('incident-min-minutes').value=s.incident_min_minutes ?? 15;
+  $('incident-max-minutes').value=s.incident_max_minutes ?? 60;
+  $('incident-categories').value=(s.incident_categories || []).join('\n');
+  $('proactive-enabled').checked=Boolean(s.proactive_enabled);
+  $('proactive-daily-max').value=s.proactive_daily_max ?? 2;
+  $('proactive-min-gap-minutes').value=s.proactive_min_gap_minutes ?? 180;
+  $('proactive-sessions').value=(s.proactive_sessions || []).join('\n');
+  for(const kind of ['schedule','diary','reply','incident'])$(`prompt-${kind}`).value=s[`prompt_${kind}`] || '';
   renderBackupSettings();
   $('chat-scope').value=s.whitelist_enabled?'whitelist':s.all_chats_enabled?'all':'none';
   $('auto-schedule-time').value = s.auto_schedule_time || '00:00';

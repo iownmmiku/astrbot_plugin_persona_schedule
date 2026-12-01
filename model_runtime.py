@@ -62,7 +62,7 @@ class PriorityLimiter:
 
 
 class ModelRuntime:
-    PURPOSES = {"schedule", "reply", "diary", "adaptive", "incident", "notice", "preview"}
+    PURPOSES = {"schedule", "reply", "diary", "adaptive", "incident", "notice", "preview", "proactive"}
 
     def __init__(self, store, *, capacity=3):
         self.store = store
@@ -82,7 +82,7 @@ class ModelRuntime:
 
     def classify(self, purpose):
         scope = self._scope.get()
-        purpose, background = scope if scope else (purpose, purpose in {"incident", "notice"})
+        purpose, background = scope if scope else (purpose, purpose in {"incident", "notice", "proactive"})
         if purpose not in self.PURPOSES:
             raise ValueError("模型任务用途无效")
         if purpose in {"reply", "adaptive"}:

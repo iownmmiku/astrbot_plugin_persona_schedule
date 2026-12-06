@@ -40,7 +40,18 @@ FAILURE_RETRY_SECONDS = 300   # backoff after a failed task
 AUTOMATIC_BACKOFF_SECONDS = (300, 900, 3600, 6 * 3600)
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.11")
+def history_length(conversation):
+    """Number of stored history entries, or None when it cannot be read."""
+    history = field(conversation, "history", None)
+    if isinstance(history, str):
+        try:
+            history = json.loads(history or "[]")
+        except ValueError:
+            return None
+    return len(history) if isinstance(history, list) else None
+
+
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.12")
 class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -209,6 +220,45 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         for old in sorted(archive)[:-LOCKED_DAY_ARCHIVE]:
             archive.pop(old)
 
+    def _ready_plan(self, persona, day=""):
+        """Return the saved (profile, calendar, schedule) when no model call is needed."""
+        cached = self.store.data["personas"].get(persona["id"], {})
+        profile = cached.get("profile")
+        if cached.get("key") != persona["key"] or not profile:
+            return None
+        requested_day = day or datetime.now(ZoneInfo(profile["timezone"])).date().isoformat()
+        year = str(date.fromisoformat(requested_day).year)
+        calendar = cached.get("calendars", {}).get(year)
+        schedule = cached.get("days", {}).get(requested_day)
+        rules = cached.get("recurrences", [])
+        if (calendar is not None and schedule is not None
+                and (not rules and not any(is_recurring_event(row) for row in calendar.get("events", []))
+                     or apply_recurrences(calendar, rules, int(year)) == calendar)):
+            return profile, calendar, self.effective_schedule(persona, schedule)
+        return None
+
+    def _start_chat_plan(self, persona, umo):
+        """Generate a missing plan in the background; the chat never waits for it."""
+        pid = persona["id"]
+        task = self.plan_tasks.get(pid)
+        if task and not task.done():
+            return
+        if any(j["persona_id"] == pid and j["status"] == "running" for j in self.jobs.values()):
+            return
+
+        async def run():
+            try:
+                result = await self.ensure(persona, umo)
+                if result:
+                    self.store.log(f"已在后台生成 {pid} 的 {result[2]['date']} 日程", defer=True)
+            except Exception as exc:
+                # Pauses this session's checks for a while instead of retrying
+                # on every message; the saved weekly profile is reused later.
+                self._report_failure(umo, exc)
+
+        self.store.log(f"{pid} 还没有今天的日程，已转入后台生成；生成前的消息照常回复", defer=True)
+        self.plan_tasks[pid] = self._spawn(run(), "schedule-chat-plan-" + digest(pid))
+
     async def ensure(self, persona, umo="", day="", *, force="", progress=None, automatic=False):
         if progress:
             progress("waiting", 5, "等待角色档案生成锁")
@@ -230,18 +280,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             # Complete plans are immutable while a background rebuild waits on
             # the model. Chats can use that saved snapshot without waiting for
             # tomorrow's optional generation to release the persona write lock.
-            cached = self.store.data["personas"].get(persona["id"], {})
-            profile = cached.get("profile")
-            if cached.get("key") == persona["key"] and profile:
-                requested_day = day or datetime.now(ZoneInfo(profile["timezone"])).date().isoformat()
-                year = str(date.fromisoformat(requested_day).year)
-                calendar = cached.get("calendars", {}).get(year)
-                schedule = cached.get("days", {}).get(requested_day)
-                rules = cached.get("recurrences", [])
-                if (calendar is not None and schedule is not None
-                        and (not rules and not any(is_recurring_event(row) for row in calendar.get("events", []))
-                             or apply_recurrences(calendar, rules, int(year)) == calendar)):
-                    return profile, calendar, self.effective_schedule(persona, schedule)
+            ready = self._ready_plan(persona, day)
+            if ready is not None:
+                return ready
         async with self._lock(self.persona_locks, persona["id"]):
             if inactive():
                 return None
@@ -272,6 +313,24 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 old_weekly = (original.get("profile") or {}).get("weekly", [])
                 record["profile"]["weekly"] = merge_locked_slots(record["profile"]["weekly"], old_weekly, weekly=True)
                 changed = True
+                if not original.get("profile"):
+                    # First-time setup: keep the new weekly profile even if the
+                    # yearly calendar fails, so a retry resumes from there. A
+                    # rebuild of an existing profile still commits atomically.
+                    await self._require_current_persona(persona)
+                    if digest(records.get(persona["id"])) != fingerprint:
+                        raise ValueError("生成期间日程已变化，已保留最新安排，请重试")
+                    staged = copy.deepcopy(record)
+                    records[persona["id"]] = staged
+                    try:
+                        self.store.save()
+                    except Exception:
+                        if previous is None:
+                            records.pop(persona["id"], None)
+                        else:
+                            records[persona["id"]] = previous
+                        raise
+                    previous, fingerprint = staged, digest(staged)
             profile = record["profile"]
             now = datetime.now(ZoneInfo(profile["timezone"]))
             day = day or now.date().isoformat()
@@ -667,7 +726,13 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             if not env:
                 return None
             self._remember_session(env, event.get_sender_name())
-            profile, _, schedule = await self.ensure(env["persona"], umo)
+            self._drop_queue_after_reset(umo, env["conversation"])
+            ready = self._ready_plan(env["persona"])
+            if ready is None:
+                # Generating a first plan can take minutes; reply normally now.
+                self._start_chat_plan(env["persona"], umo)
+                return None
+            profile, _, schedule = ready
             if not allowed(self.store.settings, umo):
                 return None
             now = datetime.now(ZoneInfo(profile["timezone"]))
@@ -724,10 +789,35 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         else:
             due = time.time() + 2
         message = event.message_str.strip() or "[非文本消息，附件内容未解析]"
-        self.store.enqueue(env["umo"], env["cid"], env["persona"]["key"], event.get_sender_name(),
-                           message, time.time(), due, slot["status"], slot["title"])
+        queue = self.store.enqueue(env["umo"], env["cid"], env["persona"]["key"], event.get_sender_name(),
+                                   message, time.time(), due, slot["status"], slot["title"])
+        # Lets an in-place reset (same conversation ID, emptied history) be told apart.
+        queue["history_seen"] = max(queue.get("history_seen", 0), history_length(env.get("conversation")) or 0)
         event.set_extra(NAME + ":queued", True)
         event.stop_event()
+
+    def _drop_queue_after_reset(self, umo, conversation):
+        """Discard messages queued before an in-place reset and return the live queue.
+
+        Some AstrBot versions reset by emptying the current conversation's
+        history while keeping its ID, so the ID check alone cannot see it.
+        """
+        queue = self.store.data["queues"].get(umo)
+        if not queue or conversation is None or queue.get("delivery") == "sending":
+            return queue
+        length = history_length(conversation)
+        if length is None:  # unknown, never a reason to drop messages
+            return queue
+        seen = max(queue.get("history_seen", 0), length)
+        if seen and not length:
+            self.store.data["queues"].pop(umo, None)
+            self.store.log("对话已被重置，已丢弃重置前暂存的消息")
+            self.store.save()
+            return None
+        if seen != queue.get("history_seen", 0):
+            queue["history_seen"] = seen
+            self.store.save_soon()
+        return queue
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-100)
     async def intercept_message(self, event: AstrMessageEvent):
@@ -949,6 +1039,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     queue.update(delivery="paused", reason="对话或人设已切换，请清除旧队列")
                     self.store.save()
                     return
+                queue = self._drop_queue_after_reset(umo, env["conversation"])
                 if not queue:
                     record = self.store.data["personas"].get(env["persona"]["id"], {})
                     profile = record.get("profile")
@@ -1016,6 +1107,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             self._send_health(umo, "paused")
             self.store.save()
             return
+        if self._drop_queue_after_reset(umo, current["conversation"]) is not queue:
+            self._send_health(umo, "deferred")
+            return
         record = self._record(current["persona"])
         current_profile = record["profile"]
         if current_profile is None:
@@ -1054,6 +1148,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             self.store.save()
             return
         self._send_health(umo, "accepted", verified=sent is True, sent_at=time.time())
+        self._mark_outbound(env)
         try:
             add_material(self.store, env, "assistant", reply, time.time(), "aggregate:" + digest(sorted(ids)))
         except Exception as exc:

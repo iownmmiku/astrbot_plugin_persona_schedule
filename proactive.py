@@ -107,6 +107,7 @@ class ProactiveMixin:
                 return
             plan["sent"] += 1
             plan["last_at"] = time.time()
+            self._mark_outbound(env)
             self.store.save()
             self.store.log("角色主动发出了一条消息", defer=True)
             try:
@@ -135,6 +136,12 @@ class ProactiveMixin:
         # A conversation in progress needs no opener.
         if now_ts - meta.get("last_inbound", 0) < settings["active_conversation_minutes"] * 60:
             return "active"
+        # The character spoke last (a delayed reply or notice) and got no answer
+        # yet: wait the same minimum gap before opening again.
+        last_outbound = meta.get("last_outbound", 0)
+        if (last_outbound > meta.get("last_inbound", 0)
+                and now_ts - last_outbound < settings["proactive_min_gap_minutes"] * 60):
+            return "unanswered"
         record = self.store.data["personas"].get(env["persona"]["id"], {})
         profile = record.get("profile")
         if record.get("key") != env["persona"]["key"] or not profile:

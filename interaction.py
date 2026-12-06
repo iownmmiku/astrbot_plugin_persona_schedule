@@ -31,6 +31,11 @@ class InteractionMixin:
                 self.adjustments.pop(oldest, None)
         return meta
 
+    def _mark_outbound(self, env):
+        """Remember a message the plugin sent on its own (not a direct reply)."""
+        self._dialogue_meta(env)["last_outbound"] = time.time()
+        self.store.save_soon()
+
     def _effective_slot(self, env, schedule, slot, now):
         if not self.store.settings["adaptive_enabled"]:
             return slot
@@ -286,6 +291,8 @@ class InteractionMixin:
             status.update(status="sent" if accepted is True else "failed" if accepted is False else "uncertain",
                           retry_at=time.time() + 300)
             self.store.save()
+            if accepted is not False:
+                self._mark_outbound(env)
             if accepted is True:
                 try:
                     result = self.context.conversation_manager.add_message_pair(env["cid"],

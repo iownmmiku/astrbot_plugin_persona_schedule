@@ -66,7 +66,7 @@
     "default": 15
   },
   "timeout_seconds": {
-    "description": "单次模型调用超时（秒）",
+    "description": "单次模型调用超时（秒）；生成人设周表时自动放宽到 2 倍，生成年度活动时放宽到 3 倍",
     "type": "int",
     "default": 90
   },

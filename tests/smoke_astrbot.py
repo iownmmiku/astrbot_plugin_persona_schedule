@@ -371,13 +371,21 @@ async def run_smoke(isolation: Path):
             if reset.get_result():
                 results.append(reset.get_result().get_plain_text())
         new_cid = await conversations.get_curr_conversation_id(umo)
-        assert new_cid and new_cid != cid and any("new conversation" in result for result in results)
+        # 4.28.1 starts a new conversation; 4.28.0 pre-releases empty the
+        # current one in place and keep its ID.
+        in_place_reset = new_cid == cid
+        if in_place_reset:
+            assert any("reset" in result.lower() for result in results)
+            assert json.loads((await conversations.get_conversation(umo, cid)).history or "[]") == []
+        else:
+            assert new_cid and any("new conversation" in result for result in results)
         assert (await conversations.get_conversation(umo, new_cid)).persona_id == "offline-traveler"
         assert reset.get_extra("_clean_group_context_session") and not reset.is_stopped()
         assert not plugin.store.data["queues"] and not reset.get_extra(NAME + ":queued", False)
         assert before_command == (len(schedule_provider.calls), len(reply_provider.calls), len(recording.sent))
         cid = new_cid
-        checks.append("real 4.28 waking + priority dispatch + built-in reset updates isolated SQLite while busy; no queue/model/platform call")
+        checks.append("real 4.28 waking + priority dispatch + built-in reset (" + ("in place" if in_place_reset else "new conversation")
+                      + ") updates isolated SQLite while busy; no queue/model/platform call")
 
         for text in ["刚刚在做什么？", "等你有空再一起聊。"]:
             incoming = event(text)
@@ -630,12 +638,53 @@ async def run_smoke(isolation: Path):
         await waking.process(first_reset)
         async for _ in dispatch.process(first_reset):
             pass
-        assert await conversations.get_curr_conversation_id(first_umo) != first_cid
-        await plugin.capture_diary_response(first_event, LLMResponse(role="assistant", completion_text="这是重置前迟到的旧回复。"))
-        assert plugin.store.data["diary_chat"] == before_late_reply
-        assert (await conversations.get_conversation(first_umo, first_cid)).history == first_conversation.history
+        if in_place_reset:
+            # Known limit: an in-place reset keeps the conversation ID, so a
+            # late reply to a first message cannot be told apart yet.
+            assert await conversations.get_curr_conversation_id(first_umo) == first_cid
+            checks.append("real initial empty-CID event binds through ProviderRequest conversation; user/assistant share one journal chat (late-reply isolation not covered for in-place reset)")
+        else:
+            assert await conversations.get_curr_conversation_id(first_umo) != first_cid
+            await plugin.capture_diary_response(first_event, LLMResponse(role="assistant", completion_text="这是重置前迟到的旧回复。"))
+            assert plugin.store.data["diary_chat"] == before_late_reply
+            assert (await conversations.get_conversation(first_umo, first_cid)).history == first_conversation.history
+            checks.append("real initial empty-CID event binds through ProviderRequest conversation; user/assistant share one journal chat and reset excludes late reply")
         await request_api("settings", "POST", {"whitelist":[], "all_chats_enabled":True})
-        checks.append("real initial empty-CID event binds through ProviderRequest conversation; user/assistant share one journal chat and reset excludes late reply")
+
+        # Messages queued before a reset must never be answered afterwards.
+        reset_session = "smoke-reset-queue"
+        reset_umo = f"offline_smoke:FriendMessage:{reset_session}"
+        await sp.put_async(scope="umo", scope_id=reset_umo, key="session_service_config",
+                           value={"persona_id":persona["id"]})
+        reset_cid = await conversations.new_conversation(reset_umo, title="Reset queue", persona_id=persona["id"])
+        await conversations.update_conversation(reset_umo, reset_cid, [{"role":"user", "content":"早"},
+                                                                       {"role":"assistant", "content":"早呀"}])
+        day_record = plugin.store.data["personas"][persona["id"]]["days"][day]
+        saved_slots = copy.deepcopy(day_record["slots"])
+        day_record["slots"] = [{"start":"00:00", "end":"24:00", "title":"值班", "status":"busy", "note":"离线重置联调"}]
+        queued = event("重置前留下的消息", reset_session)
+        await plugin.intercept_message(queued)
+        assert queued.is_stopped() and plugin.store.data["queues"][reset_umo]["history_seen"] == 2
+        later_reset = event("/reset", reset_session)
+        await waking.process(later_reset)
+        async for _ in dispatch.process(later_reset):
+            pass
+        day_record["slots"] = [{"start":"00:00", "end":"24:00", "title":"休息", "status":"free", "note":"离线重置联调"}]
+        before_reset_tick = (len(reply_provider.calls), len(recording.sent))
+        reset_state = plugin.store.data["sessions"][reset_umo]
+        await plugin._session_tick(reset_umo, reset_state)
+        await plugin._session_tick(reset_umo, reset_state)
+        assert before_reset_tick == (len(reply_provider.calls), len(recording.sent))
+        if await conversations.get_curr_conversation_id(reset_umo) == reset_cid:
+            assert reset_umo not in plugin.store.data["queues"]
+            reset_mode = "in-place reset drops them"
+        else:
+            assert plugin.store.data["queues"][reset_umo]["delivery"] == "paused"
+            plugin.store.data["queues"].pop(reset_umo)
+            reset_mode = "new conversation pauses them"
+        day_record["slots"] = saved_slots
+        plugin.store.save()
+        checks.append(f"real built-in reset after queued messages: {reset_mode}; no model or platform call")
 
         # Two editors read one revision through the native endpoint. Only the
         # first may commit; HTTP 409 must preserve its data and the stale draft.

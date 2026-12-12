@@ -77,6 +77,7 @@ class WorkbenchMixin:
         while len(entries) > 1 and len(json.dumps(entries, ensure_ascii=False).encode("utf-8")) > HISTORY_BYTES:
             entries.pop(0)
         self.store.data["edit_history"][persona["id"]] = entries
+        self.store.history_changed()
         return entry["id"]
 
     def _commit_edit(self, persona, record_before, record_after, kind, day="", *, clear_adjustments=False):
@@ -114,6 +115,7 @@ class WorkbenchMixin:
                 self.store.data["edit_history"].pop(pid, None)
             if not had_root and not self.store.data.get("edit_history"):
                 self.store.data.pop("edit_history", None)
+            self.store.history_changed()
             self.adjustments.update(removed)
             self.store.data["incidents"] = previous_incidents
             raise

@@ -12,6 +12,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 NAME = "astrbot_plugin_persona_schedule"
+HISTORY_KEY = "edit_history"          # kept in its own file, rewritten only when edits change it
+HISTORY_FILE = "edit_history.json"
 
 
 async def maybe_await(value):
@@ -384,8 +386,10 @@ class Store:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "state.json"
+        self.history_path = self.root / HISTORY_FILE
+        self._history_dirty = False
         self._save_metrics = {"save_count": 0, "failed_count": 0, "last_ms": 0.0,
-                              "max_ms": 0.0, "bytes": 0, "backup_error": ""}
+                              "max_ms": 0.0, "bytes": 0, "history_bytes": 0, "backup_error": ""}
         self._save_samples = []
         self._last_backup_at = None
         self.data = {"settings": copy.deepcopy(DEFAULTS), "personas": {}, "sessions": {}, "queues": {}, "logs": [],
@@ -413,6 +417,11 @@ class Store:
             loaded = recover_latest(self)
             self.data.update(loaded)
             self.data["settings"] = validate_settings(loaded.get("settings", {}), DEFAULTS)
+        if HISTORY_KEY in self.data:
+            # Older versions (and every backup) keep the history inline; move it out.
+            self._history_dirty = True
+        else:
+            self._load_history()
         for queue in self.data["queues"].values():
             queue.setdefault("expired", 0)
             if queue.get("delivery") == "sending":
@@ -423,6 +432,37 @@ class Store:
     @property
     def settings(self):
         return self.data["settings"]
+
+    def _load_history(self):
+        if not self.history_path.exists():
+            return
+        try:
+            history = json.loads(self.history_path.read_text(encoding="utf-8"))
+            if not isinstance(history, dict) or any(not isinstance(rows, list) for rows in history.values()):
+                raise ValueError("invalid edit history")
+        except (ValueError, TypeError, UnicodeDecodeError):
+            # Undo snapshots are optional; keep the damaged file and start empty.
+            try:
+                self.history_path.replace(self.root / ("edit_history.corrupt-" + uuid.uuid4().hex + ".json"))
+            except OSError:
+                pass
+            return
+        self._save_metrics["history_bytes"] = self.history_path.stat().st_size
+        if history:
+            self.data[HISTORY_KEY] = history
+
+    def history_changed(self):
+        """Edit snapshots changed; the next save rewrites their separate file."""
+        self._history_dirty = True
+
+    def _write_history(self):
+        content = json.dumps(self.data.get(HISTORY_KEY) or {}, ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8")
+        temp = self.history_path.with_suffix(".tmp")
+        temp.write_bytes(content)
+        temp.replace(self.history_path)
+        self._history_dirty = False
+        self._save_metrics["history_bytes"] = len(content)
 
     def save_soon(self):
         """Mark non-critical changes (diagnostic logs) for the next flush.
@@ -442,13 +482,20 @@ class Store:
         started = time.perf_counter()
         temp = self.path.with_suffix(".tmp")
         try:
+            # The history file goes first: if the main write then fails, callers
+            # roll back and mark the history again, so the files never disagree
+            # about anything but an extra undo snapshot.
+            if self._history_dirty:
+                self._write_history()
+            state = {key: value for key, value in self.data.items() if key != HISTORY_KEY}
             # Compact JSON avoids formatting the entire archive on every small
             # queue/material update; the file stays standard UTF-8 JSON.
-            content = json.dumps(self.data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            content = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             temp.write_bytes(content)
             temp.replace(self.path)
         except Exception:
             self._save_metrics["failed_count"] += 1
+            self._dirty = True  # deferred changes are retried by the next flush
             raise
         finally:
             elapsed = (time.perf_counter() - started) * 1000

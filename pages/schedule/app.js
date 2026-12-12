@@ -218,7 +218,7 @@ function renderRuntimeMetrics() {
   $('model-runtime-summary').innerHTML=metric('正在调用',runtime.active ?? 0)+metric('等待中',runtime.queued ?? 0)+metric('今日后台调用',runtime.background_used ?? 0)+metric('每日后台上限',runtime.background_limit?runtime.background_limit:'不限');
   const names={schedule:'日程',reply:'留言补回',diary:'日记',adaptive:'即时判断',incident:'突发情况',notice:'提前告知',preview:'情景预演'};
   $('model-runtime-list').innerHTML=Object.entries(runtime.today?.purposes || {}).map(([kind,row])=>`<div class="usage-row"><strong>${escape(names[kind] || kind)}</strong><span>${Number(row.calls || 0)} 次调用 · ${Number(row.success || 0)} 成功 · ${Number(row.failed || 0)} 失败${row.retries?' · '+Number(row.retries)+' 次重试':''}${row.budget_skipped?' · '+Number(row.budget_skipped)+' 次预算跳过':''}</span><small>累计等待 ${Number(row.wait_seconds || 0).toFixed(1)} 秒 · 调用耗时 ${Number(row.duration_seconds || 0).toFixed(1)} 秒${row.usage_samples?' · 输入 '+Number(row.input_tokens || 0)+' / 输出 '+Number(row.output_tokens || 0)+' token':' · 未提供 token 用量'}</small></div>`).join('') || '<p class="hint">今天还没有模型调用记录。</p>';
-  $('storage-metrics').innerHTML=metric('状态文件',formatBytes(storage.bytes))+metric('保存次数',storage.save_count ?? 0)+metric('最近耗时',`${Number(storage.last_ms || 0).toFixed(1)} ms`)+metric('写入 P50',`${Number(storage.p50_ms || 0).toFixed(1)} ms`)+metric('写入 P95',`${Number(storage.p95_ms || 0).toFixed(1)} ms`)+metric('最大耗时',`${Number(storage.max_ms || 0).toFixed(1)} ms`)+metric('失败次数',storage.failed_count ?? 0);
+  $('storage-metrics').innerHTML=metric('状态文件',formatBytes(storage.bytes))+metric('编辑快照',formatBytes(storage.history_bytes ?? 0))+metric('保存次数',storage.save_count ?? 0)+metric('最近耗时',`${Number(storage.last_ms || 0).toFixed(1)} ms`)+metric('写入 P50',`${Number(storage.p50_ms || 0).toFixed(1)} ms`)+metric('写入 P95',`${Number(storage.p95_ms || 0).toFixed(1)} ms`)+metric('最大耗时',`${Number(storage.max_ms || 0).toFixed(1)} ms`)+metric('失败次数',storage.failed_count ?? 0);
   if(storage.backup_error)$('storage-metrics').innerHTML+=`<p class="error">备份提示：${escape(storage.backup_error)}</p>`;
   renderRecovery(storage);
 }
@@ -1048,7 +1048,8 @@ function renderWeekFilter() {document.querySelectorAll('[data-week-filter]').for
 $('week-filter').addEventListener('click',event=>{const button=event.target.closest('[data-week-filter]');if(!button)return;weekFilter=button.dataset.weekFilter;renderWeekFilter();renderDetail();});
 for (const id of ['persona','date']) $(id).onchange=()=>action(async()=>{if(controlsLocked()){restoreDetailSelection();return;}if((dirty||(id==='persona'&&recurrenceDirty))&&!await askConfirm('切换会放弃未保存的修改，继续？')){restoreDetailSelection();return;}if(!await loadDetail({followToday:id==='persona'&&followRoleToday}))return;if(id==='date')followRoleToday=false;priorPersona=$('persona').value;priorDate=$('date').value;});
 const liveTimer=setInterval(()=>{if(state&&!document.hidden)updateLiveStatus();},1000);
-const stateTimer=setInterval(()=>{if(state)refreshLive();},15000);
+const stateTimer=setInterval(()=>{if(state&&!document.hidden)refreshLive();},15000);
+document.addEventListener('visibilitychange',()=>{if(state&&!document.hidden)refreshLive();});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state)refreshLive();});
 window.addEventListener('beforeunload',event=>{if(hasPersonaDraft()||dirtySettings||dirtyBackupSettings){event.preventDefault();event.returnValue='';}});
 window.addEventListener('pagehide',()=>{clearTimeout(pollTimer);clearInterval(liveTimer);clearInterval(stateTimer);tabTransition.cancel();});

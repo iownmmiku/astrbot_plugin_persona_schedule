@@ -31,6 +31,9 @@ from .incidents import IncidentMixin
 from .web import WebMixin
 from .proactive import ProactiveMixin
 from .model_runtime import BudgetExceeded
+from .queue_media import (FOLDER as MEDIA_FOLDER, MAX_PER_QUEUE as MEDIA_PER_QUEUE, PLACEHOLDER as IMAGE_PLACEHOLDER,
+                          image_components, image_paths, queued_count, remove as remove_media,
+                          store_images, sweep as sweep_media)
 
 GENERATED_DAY_CACHE = 45      # generated (non-manual) day plans kept per persona
 LOCKED_DAY_ARCHIVE = 90       # date-specific lock archives kept per persona
@@ -92,6 +95,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         # This optional outer gate also supports isolated cancellation tests.
         self.generation_slots = nullcontext()
         self.failures = {}
+        self.command_counts = {}  # per session; a command ends interest in replies still pending
         self.failure_streaks = {}
         self.glances = {}
         self.closing = False
@@ -708,7 +712,20 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             where = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "?"
             logger.warning("[角色日程] %s（%s）", message, where)
 
-    async def _intercept(self, event, conversation=None):
+    async def _message_environment(self, event):
+        """One lookup shared by the message-stage hooks of the same event.
+
+        The diary capture and the busy check run back to back for each message;
+        hooks at the LLM boundary still resolve the session again on purpose.
+        """
+        cached = event.get_extra(NAME + ":message_env", None)
+        if cached is not None:
+            return cached["env"]
+        env = await self.environment(event.unified_msg_origin, event.get_platform_name())
+        event.set_extra(NAME + ":message_env", {"env": env})
+        return env
+
+    async def _intercept(self, event, conversation=None, *, shared=False):
         umo = event.unified_msg_origin
         event.set_extra(NAME + ":checked_context", None)
         if not allowed(self.store.settings, umo) or self._control(event):
@@ -722,7 +739,10 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         if self.failures.get(umo, 0) > time.time():
             return None
         try:
-            env = await self.environment(umo, event.get_platform_name(), conversation)
+            if shared and conversation is None:
+                env = await self._message_environment(event)
+            else:
+                env = await self.environment(umo, event.get_platform_name(), conversation)
             if not env:
                 return None
             self._remember_session(env, event.get_sender_name())
@@ -753,7 +773,8 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 event.set_extra(NAME + ":checked_context", {"umo": umo, "cid": env["cid"],
                     "persona_id": env["persona"]["id"], "persona_key": env["persona"]["key"]})
                 return schedule, slot
-            self._queue_schedule_message(event, env, slot, end)
+            row_id = self._queue_schedule_message(event, env, slot, end)
+            await self._attach_queue_images(event, umo, row_id)
             return None
         except Exception as exc:
             self._report_failure(umo, exc)
@@ -788,13 +809,42 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             due = time.time() + random.uniform(*slow_bounds(slot, self.store.settings))
         else:
             due = time.time() + 2
-        message = event.message_str.strip() or "[非文本消息，附件内容未解析]"
+        parts = [event.message_str.strip()] if event.message_str.strip() else []
+        parts += [IMAGE_PLACEHOLDER] * len(image_components(event))
+        message = " ".join(parts) or "[非文本消息，附件内容未解析]"
         queue = self.store.enqueue(env["umo"], env["cid"], env["persona"]["key"], event.get_sender_name(),
                                    message, time.time(), due, slot["status"], slot["title"])
         # Lets an in-place reset (same conversation ID, emptied history) be told apart.
         queue["history_seen"] = max(queue.get("history_seen", 0), history_length(env.get("conversation")) or 0)
         event.set_extra(NAME + ":queued", True)
         event.stop_event()
+        return queue["messages"][-1]["id"]
+
+    @property
+    def media_dir(self):
+        return self.store.root / MEDIA_FOLDER
+
+    async def _attach_queue_images(self, event, umo, row_id):
+        """Keep a local copy of images sent while busy, for the later reply."""
+        components = image_components(event)
+        queue = self.store.data["queues"].get(umo)
+        if not components or queue is None:
+            return
+        names = await store_images(self.media_dir, components, MEDIA_PER_QUEUE - queued_count(queue))
+        if not names:
+            return
+        queue = self.store.data["queues"].get(umo)
+        row = next((r for r in queue["messages"] if r["id"] == row_id), None) if queue else None
+        if row is None or queue.get("delivery") == "sending":
+            remove_media(self.media_dir, names)
+            return
+        row["images"] = names
+        try:
+            self.store.save()
+        except Exception as exc:
+            row.pop("images", None)
+            remove_media(self.media_dir, names)
+            logger.warning("[角色日程] 暂存图片写盘失败（%s），留言保留文字", type(exc).__name__)
 
     def _drop_queue_after_reset(self, umo, conversation):
         """Discard messages queued before an in-place reset and return the live queue.
@@ -823,10 +873,16 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
     async def intercept_message(self, event: AstrMessageEvent):
         if not (event.is_private_chat() or event.is_at_or_wake_command):
             return
-        await self._intercept(event)
+        if self._control(event):
+            # Runs after AstrBot's own command handlers. /reset may empty the
+            # history in place (same conversation ID), so a reply that was still
+            # being generated must not become diary material afterwards.
+            umo = event.unified_msg_origin
+            self.command_counts[umo] = self.command_counts.get(umo, 0) + 1
+        await self._intercept(event, shared=True)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-90)
-    async def capture_diary_input(self, event: AstrMessageEvent):
+    async def capture_diary_input(self, event: AstrMessageEvent, *, shared=True):
         """Record only text addressed to the bot in an explicit diary whitelist."""
         if (not chat_enabled(self.store.settings, event.unified_msg_origin)
                 or event.get_extra(NAME + ":diary_capture", None) or self._control(event)
@@ -837,14 +893,18 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             return
         received_at = time.time()
         try:
-            env = await self.environment(event.unified_msg_origin, event.get_platform_name())
+            if shared:
+                env = await self._message_environment(event)
+            else:
+                env = await self.environment(event.unified_msg_origin, event.get_platform_name())
             if not env:
                 return
             message_id = field(getattr(event, "message_obj", None), "message_id", "")
             token = str(message_id) if message_id else uuid.uuid4().hex
             identity = {"umo": env["umo"], "cid": env["cid"], "persona": {k: env["persona"][k] for k in ("id", "key")}}
             if add_material(self.store, identity, "user", value, received_at, token):
-                event.set_extra(NAME + ":diary_capture", {"env": identity, "token": token})
+                event.set_extra(NAME + ":diary_capture", {"env": identity, "token": token,
+                                "commands": self.command_counts.get(env["umo"], 0)})
         except Exception as exc:
             logger.warning("[角色日程] 日记文本采集失败（%s），聊天继续", type(exc).__name__)
 
@@ -853,6 +913,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         marker = event.get_extra(NAME + ":diary_capture", None)
         value = field(response, "completion_text", "")
         if (not marker or not chat_enabled(self.store.settings, event.unified_msg_origin)
+                or marker.get("commands", 0) != self.command_counts.get(event.unified_msg_origin, 0)
                 or field(response, "role", "assistant") != "assistant"
                 or field(response, "tools_call_name", None) or field(response, "tool_calls", None)):
             return
@@ -890,7 +951,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
 
     @filter.on_llm_request(priority=-100)
     async def inject_schedule(self, event: AstrMessageEvent, req):
-        await self.capture_diary_input(event)
+        await self.capture_diary_input(event, shared=False)
         await self._bind_diary_request(event, req)
         # Only replace our own transient block if the same request is checked
         # again. Preserve the user's text, history and other plugins' parts.
@@ -940,7 +1001,8 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         slot = self._maybe_glance(event, env, schedule, slot, self.store.data["queues"].get(env["umo"]))
         if slot["status"] != "free" or self.store.data["queues"].get(env["umo"]):
             clear_request()
-            self._queue_schedule_message(event, env, slot, end)
+            row_id = self._queue_schedule_message(event, env, slot, end)
+            await self._attach_queue_images(event, env["umo"], row_id)
             return
         if not isinstance(reservation, dict) or reservation.get("identity") != identity:
             self._release_notice_reservation(reservation)
@@ -969,10 +1031,13 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         now = time.time()
         self.last_tick = now
         if prune_materials(self.store, now):
-            self.store.save()
+            self.store.save_soon()
         if self.store.prune_expired(now):
             self.store.log("已逐条清理超过保留期限的留言，保留期限内的新留言", defer=True)
         self.store.flush()
+        if now - getattr(self, "_media_swept_at", 0) >= 600:
+            self._media_swept_at = now
+            sweep_media(self.media_dir, self.store.data["queues"], now)
         self._prune_runtime(now)
         self._schedule_incidents(now)
         if not self.store.settings["enabled"]:
@@ -1082,10 +1147,17 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         if isinstance(history, str):
             history = json.loads(history)
         contexts = history[-12:] if isinstance(history, list) else []
+        images, prompt_rows = [], []
+        for row in messages:
+            paths = image_paths(self.media_dir, [row])
+            images += paths
+            prompt_rows.append({**{k: v for k, v in row.items() if k != "images"},
+                                **({"attached_images": len(paths)} if paths else {})})
         self._send_health(umo, "generating", verified=False)
         try:
             async with self.generation_slots:
-                reply = (await self.generator.reply(env["persona"], messages, schedule, slot, umo, contexts)).strip()
+                reply = (await self.generator.reply(env["persona"], prompt_rows, schedule, slot, umo, contexts,
+                                                    images=images)).strip()
         except Exception as exc:
             self._send_health(umo, "failed", error=type(exc).__name__, verified=False)
             raise

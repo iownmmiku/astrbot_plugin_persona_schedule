@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
@@ -189,6 +190,7 @@ class DiaryContextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retention_and_restart(self):
         await self.capture()
+        self.plugin.store.flush()  # the next poll writes deferred material
         reloaded = Store(self.temp.name)
         self.assertEqual(select_materials(reloaded, self.persona, self.day, 'Asia/Shanghai')['message_count'], 1)
         self.assertTrue(prune_materials(reloaded, self.at+9*86400))
@@ -314,24 +316,29 @@ class DiaryContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bind_initial_material(self.plugin.store, original, current, 'first'))
         self.assertEqual(self.plugin.store.data['diary_chat'], saved)
 
-    async def test_failed_material_write_can_retry_without_duplicate_or_lost_marker(self):
-        before = copy.deepcopy(self.plugin.store.data['diary_chat'])
-        with patch.object(self.plugin.store, 'save', side_effect=OSError('disk fixture')):
-            with self.assertRaises(OSError):
-                add_material(self.plugin.store, self.env, 'user', '可重试文本', self.at, 'retry')
-        self.assertEqual(self.plugin.store.data['diary_chat'], before)
-        self.assertTrue(add_material(self.plugin.store, self.env, 'user', '可重试文本', self.at, 'retry'))
-        self.assertEqual(self.material()['message_count'], 1)
+    async def test_material_waits_for_next_flush_instead_of_rewriting_state(self):
+        self.plugin.store.flush()
+        with patch.object(self.plugin.store, 'save', wraps=self.plugin.store.save) as save:
+            self.assertTrue(add_material(self.plugin.store, self.env, 'user', '延后写盘', self.at, 'later'))
+            self.assertFalse(add_material(self.plugin.store, self.env, 'user', '延后写盘', self.at, 'later'))
+            save.assert_not_called()
+            self.plugin.store.flush()
+            save.assert_called_once()
+        reloaded = Store(self.temp.name)
+        self.assertEqual(select_materials(reloaded, self.persona, self.day, 'Asia/Shanghai')['message_count'], 1)
+        self.assertEqual(reloaded.data['diary_sequence'], self.plugin.store.data['diary_sequence'])
 
-    async def test_failed_binding_save_restores_original_identity(self):
+    async def test_failed_flush_keeps_bound_material_for_the_next_poll(self):
         initial = {**self.env, 'cid': ''}
         add_material(self.plugin.store, initial, 'user', 'first', self.at, 'first')
-        before = copy.deepcopy(self.plugin.store.data['diary_chat'])
-        with patch.object(self.plugin.store, 'save', side_effect=OSError('disk fixture')):
-            with self.assertRaises(OSError):
-                bind_initial_material(self.plugin.store, initial, self.env, 'first')
-        self.assertEqual(self.plugin.store.data['diary_chat'], before)
         self.assertTrue(bind_initial_material(self.plugin.store, initial, self.env, 'first'))
+        with patch.object(Path, 'write_bytes', side_effect=OSError('disk fixture')):
+            with self.assertRaises(OSError):
+                self.plugin.store.flush()
+        self.assertEqual(self.material()['message_count'], 1)
+        self.plugin.store.flush()  # the next poll retries without another change
+        reloaded = Store(self.temp.name)
+        self.assertEqual(select_materials(reloaded, self.persona, self.day, 'Asia/Shanghai')['message_count'], 1)
 
     async def test_binding_preserves_session_day_limit_and_omission_count(self):
         initial = {**self.env, 'cid': ''}

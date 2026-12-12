@@ -216,12 +216,31 @@ class Generator:
             raise ValueError("请先在 AstrBot 配置聊天模型，或在插件设置中选择模型")
         return field(await provider_meta(provider), "id")
 
+    async def accepts_images(self, provider_id):
+        """Same rule as AstrBot: an empty modality list means not configured."""
+        getter = getattr(self.context, "get_provider_by_id", None)
+        if not callable(getter):
+            return False
+        try:
+            provider = getter(provider_id)
+            provider = await provider if inspect.isawaitable(provider) else provider
+        except Exception:
+            return False
+        modalities = field(field(provider, "provider_config", None) or {}, "modalities", None)
+        return modalities == [] or isinstance(modalities, list) and "image" in modalities
+
     async def generate(self, system, payload, umo="", *, contexts=None, purpose="schedule", before_generate=None, retry=False,
-                       timeout_scale=1):
+                       timeout_scale=1, image_urls=None):
         async def invoke(provider_id):
+            extra, data = {}, payload
+            if image_urls:
+                if await self.accepts_images(provider_id):
+                    extra["image_urls"] = list(image_urls)
+                else:
+                    data = {**payload, "images_unavailable": True}
             return await self.context.llm_generate(
                 chat_provider_id=provider_id, system_prompt=system,
-                prompt=json.dumps(payload, ensure_ascii=False), contexts=contexts or [])
+                prompt=json.dumps(data, ensure_ascii=False), contexts=contexts or [], **extra)
         # Long structured outputs (weekly profile, yearly calendar) get a
         # multiple of the configured timeout; chat replies keep it as is.
         timeout = self.store.settings["timeout_seconds"] * timeout_scale
@@ -350,7 +369,7 @@ class Generator:
             raise ValueError("主动消息为空")
         return result
 
-    async def reply(self, persona, messages, schedule, slot, umo, contexts):
+    async def reply(self, persona, messages, schedule, slot, umo, contexts, *, images=()):
         profile = self.store.data["personas"].get(persona["id"], {}).get("profile") or {}
         tz = ZoneInfo(profile.get("timezone", self.store.settings["timezone"]))
         messages = [{**row, "received_at": datetime.fromtimestamp(row["at"], tz).isoformat()} for row in messages]
@@ -363,10 +382,14 @@ tone=tired 或睡眠/休息延后时，语气可带一点倦意和睡意，同�
 urgent 短暂回复例外应关心眼前事情，不夸大承诺，不臆测诊断或编造处置。"""
         until = adaptation.get("until")
         contact_until = datetime.fromtimestamp(until, tz).isoformat() if isinstance(until, (int, float)) else None
+        if images:
+            extra += """
+部分留言带图片：attached_images 是该条附上的图片张数，图片按留言顺序附在本条消息后，可以自然回应图片内容。
+如果 images_unavailable 为 true，说明当前模型看不到这些图片，不能声称看过。"""
         return await self.generate(persona["prompt"] + "\n" + """你刚刚有空看手机，以下是用户在你忙碌或半忙期间发来的留言。
 结合这些留言统一回复一句简短自然的话，符合人设并接住重点；不要逐条回复、不要写旁白或系统通知。
 可简短说明刚才在做什么，不能声称看过未提供的图片、听过语音或执行过工具操作。
 当前半忙时回复更短。只输出发给用户的纯文本。""" + "\n" + extra + prompt_extra(self.store.settings, "reply"),
             {"queued_messages": messages, "today_summary": schedule["summary"], "current_activity": slot,
              "temporary_contact_until": contact_until},
-            umo, contexts=contexts, purpose="reply")
+            umo, contexts=contexts, purpose="reply", image_urls=list(images) or None)

@@ -44,7 +44,7 @@ async def run_smoke(isolation: Path):
     from astrbot.core import astrbot_config, db_helper, sp
     from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
     from astrbot.core.conversation_mgr import ConversationManager
-    from astrbot.core.message.components import Plain
+    from astrbot.core.message.components import Image, Plain
     from astrbot.core.persona_mgr import PersonaManager
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.manager import PlatformManager
@@ -97,7 +97,8 @@ async def run_smoke(isolation: Path):
             return ["offline-default", "offline-plan", "offline-reply"]
 
         async def text_chat(self, prompt=None, system_prompt=None, model=None, **kwargs):
-            self.calls.append({"model": model, "system_prompt": system_prompt, "prompt": prompt})
+            self.calls.append({"model": model, "system_prompt": system_prompt, "prompt": prompt,
+                               "image_urls": kwargs.get("image_urls")})
             slot = {"start": "00:00", "end": "24:00", "title": "旅人的休息时间", "status": "free", "note": "离线联调"}
             if "分析人设并生成" in (system_prompt or ""):
                 value = {"world_type": "original", "world_name": "离线测试世界", "countries": [],
@@ -409,6 +410,32 @@ async def run_smoke(isolation: Path):
         assert "看到你留下的两条消息" in json.dumps(json.loads(history.history), ensure_ascii=False)
         checks.append("real AstrMessageEvent stop + busy silence + single aggregate local delivery + SQLite history")
 
+        # A real SDK Image segment sent while busy is copied into the plugin's
+        # folder and handed to an image-capable reply provider later.
+        plan["slots"][0]["status"] = "busy"
+        picture = isolation / "incoming.png"
+        picture.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
+        with_image = event("看看这张")
+        with_image.message_obj.message.append(Image.fromFileSystem(str(picture)))
+        await plugin.intercept_message(with_image)
+        assert with_image.is_stopped()
+        queued_row = plugin.store.data["queues"][umo]["messages"][-1]
+        assert queued_row["text"] == "看看这张 [图片]" and len(queued_row["images"]) == 1
+        stored_image = plugin.media_dir / queued_row["images"][0]
+        assert stored_image.read_bytes() == picture.read_bytes()
+        plan["slots"][0]["status"] = "free"
+        plugin.store.data["queues"][umo]["due"] = time.time() - 1
+        reply_provider.provider_config["modalities"] = ["text", "image"]
+        try:
+            await plugin._session_tick(umo, session)
+        finally:
+            reply_provider.provider_config.pop("modalities", None)
+        assert len(recording.sent) == 2 and umo not in plugin.store.data["queues"]
+        assert reply_provider.calls[-1]["image_urls"] == [str(stored_image)]
+        assert json.loads(reply_provider.calls[-1]["prompt"])["queued_messages"][0]["attached_images"] == 1
+        history = await conversations.get_conversation(umo, cid)
+        checks.append("real SDK Image segment queued while busy, copied locally and passed to an image-capable reply provider")
+
         # Use the actual SDK request/event types to continue a recent chat at
         # bedtime. Only a session-local contact window may change; the saved
         # day, SQLite history and recording adapter must remain untouched.
@@ -638,17 +665,15 @@ async def run_smoke(isolation: Path):
         await waking.process(first_reset)
         async for _ in dispatch.process(first_reset):
             pass
-        if in_place_reset:
-            # Known limit: an in-place reset keeps the conversation ID, so a
-            # late reply to a first message cannot be told apart yet.
-            assert await conversations.get_curr_conversation_id(first_umo) == first_cid
-            checks.append("real initial empty-CID event binds through ProviderRequest conversation; user/assistant share one journal chat (late-reply isolation not covered for in-place reset)")
-        else:
-            assert await conversations.get_curr_conversation_id(first_umo) != first_cid
-            await plugin.capture_diary_response(first_event, LLMResponse(role="assistant", completion_text="这是重置前迟到的旧回复。"))
-            assert plugin.store.data["diary_chat"] == before_late_reply
+        # The plugin's own message hook sees the dispatched /reset; an in-place
+        # reset keeps the conversation ID, a 4.28.1 reset starts a new one.
+        assert (await conversations.get_curr_conversation_id(first_umo) == first_cid) == in_place_reset
+        await plugin.capture_diary_response(first_event, LLMResponse(role="assistant", completion_text="这是重置前迟到的旧回复。"))
+        assert plugin.store.data["diary_chat"] == before_late_reply
+        if not in_place_reset:
             assert (await conversations.get_conversation(first_umo, first_cid)).history == first_conversation.history
-            checks.append("real initial empty-CID event binds through ProviderRequest conversation; user/assistant share one journal chat and reset excludes late reply")
+        checks.append("real initial empty-CID event binds through ProviderRequest conversation; user/assistant share one journal chat and "
+                      + ("in-place" if in_place_reset else "new-conversation") + " reset excludes late reply")
         await request_api("settings", "POST", {"whitelist":[], "all_chats_enabled":True})
 
         # Messages queued before a reset must never be answered afterwards.

@@ -51,16 +51,11 @@ def _copy_materials(value):
             "dropped": {key: dict(row) for key, row in value.get("dropped", {}).items()}}
 
 
-def _save_materials(store, materials, previous):
+def _save_materials(store, materials):
+    # Raw chat material is written with the next poll (at most one tick later)
+    # instead of rewriting the whole state for every message and reply.
     store.data["diary_chat"] = materials
-    try:
-        store.save()
-    except Exception:
-        if previous is None:
-            store.data.pop("diary_chat", None)
-        else:
-            store.data["diary_chat"] = previous
-        raise
+    store.save_soon()
 
 
 def _limit_materials(materials, row):
@@ -85,7 +80,6 @@ def add_material(store, env, role, value, now, token):
         return False
     if not isinstance(value, str) or not value.strip():
         return False
-    previous = store.data.get("diary_chat")
     prune_materials(store, now)
     materials = _copy_materials(store.data.get("diary_chat", {}))
     rows = materials["messages"]
@@ -101,19 +95,11 @@ def add_material(store, env, role, value, now, token):
            "persona_id": env["persona"]["id"], "persona_key": env["persona"]["key"],
            "day": local.date().isoformat(), "timezone": tz, "role": role,
            "text": value[:MAX_TEXT], "truncated": len(value) > MAX_TEXT}
-    previous_sequence = store.data.get("diary_sequence", 0)
-    row["sequence"] = previous_sequence + 1
+    row["sequence"] = store.data.get("diary_sequence", 0) + 1
     rows.append(row)
     _limit_materials(materials, row)
     store.data["diary_sequence"] = row["sequence"]
-    try:
-        _save_materials(store, materials, previous)
-    except Exception:
-        if previous_sequence:
-            store.data["diary_sequence"] = previous_sequence
-        else:
-            store.data.pop("diary_sequence", None)
-        raise
+    _save_materials(store, materials)
     return True
 
 
@@ -140,7 +126,7 @@ def bind_initial_material(store, original, current, token):
     rebound = {**source, "id": new_id, "cid": current["cid"]}
     materials["messages"] = [rebound if row["id"] == old_id else row for row in rows]
     _limit_materials(materials, rebound)
-    _save_materials(store, materials, previous)
+    _save_materials(store, materials)
     return True
 
 

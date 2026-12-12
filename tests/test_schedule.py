@@ -451,7 +451,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.plan("busy")
         await self.plugin.intercept_message(FakeEvent())
         self.plan("free")
-        async def reply(*args):
+        async def reply(*args, **kwargs):
             self.plugin.store.settings["enabled"]=False
             return "不应该发送"
         self.plugin.generator.reply=reply
@@ -462,7 +462,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.plan("busy")
         await self.plugin.intercept_message(FakeEvent())
         self.plan("free")
-        async def reply(*args):
+        async def reply(*args, **kwargs):
             self.plan("busy")
             return "不应该发送"
         self.plugin.generator.reply=reply
@@ -473,7 +473,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.plan("busy")
         await self.plugin.intercept_message(FakeEvent("first"))
         self.plan("free")
-        async def reply(*args):
+        async def reply(*args, **kwargs):
             self.plugin.store.enqueue(UMO,"conv-1",self.persona["key"],"u","new",time.time(),time.time()-1,"slow")
             return "先回第一批"
         self.plugin.generator.reply=reply

@@ -54,7 +54,7 @@ def history_length(conversation):
     return len(history) if isinstance(history, list) else None
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.12")
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.13")
 class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)

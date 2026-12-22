@@ -9,9 +9,11 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from .core import active_events, field, prompt_extra, text, validate_events, validate_profile, validate_slots, weekly_for_day
+from .core import active_events, field, prompt_extra, recent_dialogue, text, validate_events, validate_profile, validate_slots, weekly_for_day
 from .adaptive import validate_decision
 from .model_runtime import ModelRuntime
+
+SYSTEM_REMINDER = re.compile(r"<system_reminder>.*?</system_reminder>", re.S)
 
 QUEUE_WAIT_SECONDS = 300  # longest wait for a model slot before giving up
 # Measured on a fast model: weekly profile ~60 s and a yearly calendar ~110 s,
@@ -332,9 +334,11 @@ class Generator:
         # Put history in the JSON data, never install user content as a system
         # message or allow historical tool calls into this decision request.
         history = []
-        for row in (contexts or [])[-12:]:
-            if isinstance(row, dict) and row.get("role") in {"user", "assistant"} and isinstance(row.get("content"), str):
-                history.append({"role": row["role"], "content": row["content"][:1500]})
+        for row in recent_dialogue(contexts):
+            # AstrBot's own reminder block may carry the sender's ID and name.
+            content = SYSTEM_REMINDER.sub("", row["content"]).strip()
+            if content:
+                history.append({"role": row["role"], "content": content[:1500]})
         payload = {"persona": persona["prompt"], "profile": {k: v for k, v in profile.items() if k != "weekly"},
                    "date": schedule["date"], "today_summary": str(schedule.get("summary", ""))[:1000],
                    "target_activity": target, "current_message": text(message, 4000),

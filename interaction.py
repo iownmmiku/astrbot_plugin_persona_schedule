@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from astrbot.api.event import MessageChain
 
 from .adaptive import create_adjustment, effective_activity, policy_kind, target_activity
-from .core import digest
+from .core import digest, field, recent_dialogue
 
 
 class InteractionMixin:
@@ -56,14 +56,7 @@ class InteractionMixin:
 
     @staticmethod
     def _history(env):
-        history = getattr(env.get("conversation"), "history", None)
-        if isinstance(env.get("conversation"), dict):
-            history = env["conversation"].get("history")
-        try:
-            history = json.loads(history) if isinstance(history, str) else history
-        except (ValueError, TypeError):
-            history = []
-        return history[-12:] if isinstance(history, list) else []
+        return recent_dialogue(field(env.get("conversation"), "history"))
 
     async def _adaptive_interaction(self, event, env, profile, schedule, now):
         settings, umo = self.store.settings, env["umo"]
@@ -276,7 +269,7 @@ class InteractionMixin:
             if (not current or current["cid"] != env["cid"] or current["persona"]["key"] != env["persona"]["key"]
                     or not self.store.settings["transition_notice_enabled"] or not allowed(self.store.settings, umo)
                     or meta["last_inbound"] != inbound or not latest or latest["token"] != target["token"]
-                    or latest["starts_at"] != target["starts_at"] or self.store.data["queues"].get(umo)):
+                    or latest["starts_at"] != target["starts_at"] or self._waiting_queue(env)):
                 status.update(status="cancelled")
                 self.store.save()
                 return

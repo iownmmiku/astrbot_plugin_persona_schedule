@@ -194,13 +194,13 @@ class RecurrenceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["rules"], [])
         self.assertEqual(self.plugin.store.data, before)
 
-    async def test_rules_are_durable_and_stale_persona_rules_are_not_exposed(self):
+    async def test_rules_are_durable_and_follow_an_edited_persona(self):
         await self.save([rule()])
         stored = Store(self.temp.name).data["personas"]["traveler"]["recurrences"]
         self.assertEqual(stored, self.record["recurrences"])
         self.context.persona_manager.item["system_prompt"] = "完全不同的人设"
         data = await self.plugin.web_recurrences({"persona_id": "traveler", "date": "2027-01-01"})
-        self.assertEqual(data["rules"], [])
+        self.assertEqual(data["rules"], stored)
 
     async def test_annual_manual_save_keeps_rules_in_control_of_derived_events(self):
         await self.save([rule()])

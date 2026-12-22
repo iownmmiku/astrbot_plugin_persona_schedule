@@ -158,7 +158,7 @@ def recover_latest(store):
     for row in list_backups(store):
         if row["valid"]:
             data = copy.deepcopy(read_backup(store, row["id"]))
-            from .core import DEFAULTS, validate_settings
+            from .core import DEFAULTS, hold_rows, validate_settings
             try:
                 validate_settings(data.get("settings", {}), DEFAULTS)
             except (ValueError, TypeError, KeyError):
@@ -168,7 +168,7 @@ def recover_latest(store):
             data["settings"]["enabled"] = False
             for queue in data["queues"].values():
                 if isinstance(queue, dict):
-                    queue.update(delivery="paused", reason="从备份恢复，请核对后手工处理旧留言")
+                    hold_rows(queue, "paused", "从备份恢复，请核对后手工处理旧留言")
             data["recovery_info"] = {"at": time.time(), "backup_id": row["id"],
                                      "requires_review": True}
             return data

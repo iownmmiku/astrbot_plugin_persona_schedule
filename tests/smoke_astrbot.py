@@ -331,7 +331,9 @@ async def run_smoke(isolation: Path):
             message.self_id, message.session_id, message.message_id = "smoke-bot", session_id, str(time.time_ns())
             message.sender = MessageMember(user_id=session_id, nickname="Offline user")
             message.message, message.message_str, message.raw_message = [Plain(text)], text, {}
-            return AstrMessageEvent(text, message, recording.meta(), session_id)
+            result = AstrMessageEvent(text, message, recording.meta(), session_id)
+            result.is_at_or_wake_command = True  # set by the waking stage for private chats
+            return result
 
         # Resolve and execute the real built-in reset handler using the SDK's
         # waking + plugin-dispatch stages. All writes stay in isolated SQLite;
@@ -491,6 +493,19 @@ async def run_smoke(isolation: Path):
             persisted = dump_messages_with_checkpoints([transient])
             assert "角色此刻" not in str(persisted)
             assert continuing.message_str in str(persisted)
+            # Rows exactly as AstrBot persists them: part lists on both sides,
+            # a tool round in between and a trailing WebChat checkpoint.
+            from astrbot.core.agent.message import AssistantMessageSegment, CheckpointData, Message, TextPart
+            answer = Message(role="assistant", content=[TextPart(text="那就再聊一小会儿。")])
+            answer._checkpoint_after = CheckpointData(id="offline-checkpoint")
+            stored = json.dumps(dump_messages_with_checkpoints([transient,
+                AssistantMessageSegment(content=None, tool_calls=[{"id":"c1", "type":"function",
+                    "function":{"name":"lookup", "arguments":"{}"}}]),
+                Message(role="tool", tool_call_id="c1", content="离线工具原文"), answer]), ensure_ascii=False)
+            assert "_checkpoint" in stored and "离线工具原文" in stored
+            assert plugin._history({"conversation":{"history":stored}}) == [
+                {"role":"user", "content":continuing.message_str}, {"role":"assistant", "content":"那就再聊一小会儿。"}]
+            checks.append("real persisted part lists, tool rows and checkpoint reduce to spoken user/assistant lines for model context")
             assert plugin.adjustments[umo]["until"] == adjustment["until"]
             assert plan["slots"] == slots and plan["slots"][-1]["status"] == "busy"
             assert before_adaptive == (len(schedule_provider.calls)-1, len(reply_provider.calls),
@@ -711,6 +726,56 @@ async def run_smoke(isolation: Path):
         plugin.store.save()
         checks.append(f"real built-in reset after queued messages: {reset_mode}; no model or platform call")
 
+        # AstrBot never answers empty platform notices, nor anything while AI is
+        # off for a session. Neither may turn into a delayed reply.
+        from astrbot.core.message.components import Poke
+        from astrbot.core.star.session_llm_manager import SessionServiceManager
+        scope_session = "smoke-reply-scope"
+        scope_umo = f"offline_smoke:FriendMessage:{scope_session}"
+        await sp.put_async(scope="umo", scope_id=scope_umo, key="session_service_config",
+                           value={"persona_id":persona["id"]})
+        await conversations.new_conversation(scope_umo, title="Reply scope", persona_id=persona["id"])
+        busy_slots = [{"start":"00:00", "end":"24:00", "title":"值班", "status":"busy", "note":"离线回复范围联调"}]
+        free_slots = [{**busy_slots[0], "title":"休息", "status":"free"}]
+        day_record["slots"] = busy_slots
+        for parts in ([], [Poke(id="smoke-bot")]):
+            notice = event("", scope_session)
+            notice.message_obj.message = parts
+            await plugin.intercept_message(notice)
+            assert not notice.is_stopped() and scope_umo not in plugin.store.data["queues"]
+        await SessionServiceManager.set_llm_status_for_session(scope_umo, False)
+        muted = event("AI 关闭时的消息", scope_session)
+        await plugin.intercept_message(muted)
+        assert not muted.is_stopped() and scope_umo not in plugin.store.data["queues"]
+        await SessionServiceManager.set_llm_status_for_session(scope_umo, True)
+        first = event("AI 重新开启后的留言", scope_session)
+        await plugin.intercept_message(first)
+        assert first.is_stopped() and len(plugin.store.data["queues"][scope_umo]["messages"]) == 1
+        checks.append("real SDK poke/empty notices + real per-session AI switch are left to AstrBot; enabled session still queues")
+
+        # A platform error keeps that batch for review without muting the chat.
+        day_record["slots"] = free_slots
+        scope_state, sent_before = plugin.store.data["sessions"][scope_umo], len(recording.sent)
+        with patch.object(recording, "send_by_session", side_effect=OSError("offline platform error")):
+            await plugin._session_tick(scope_umo, scope_state)
+        assert plugin.store.data["queues"][scope_umo]["delivery"] == "uncertain"
+        following = event("平台恢复后的新消息", scope_session)
+        await plugin.intercept_message(following)
+        assert not following.is_stopped()
+        day_record["slots"] = busy_slots
+        await plugin.intercept_message(event("再次忙碌时的留言", scope_session))
+        day_record["slots"] = free_slots
+        for _ in range(2):
+            await plugin._session_tick(scope_umo, scope_state)
+        assert len(recording.sent) == sent_before + 1
+        assert [row["text"] for row in plugin.store.data["queues"][scope_umo]["messages"]] == ["AI 重新开启后的留言"]
+        row = next(item for item in (await request_api("state"))["queues"] if item["umo"] == scope_umo)
+        assert (row["held"], row["delivery"]) == (1, "uncertain")
+        await request_api("queue", "POST", {"umo": scope_umo, "action": "clear"})
+        day_record["slots"] = saved_slots
+        plugin.store.save()
+        checks.append("real platform send error holds one batch; later messages chat normally and are delivered once")
+
         # Two editors read one revision through the native endpoint. Only the
         # first may commit; HTTP 409 must preserve its data and the stale draft.
         editor = await request_api("detail", payload={"persona_id": persona["id"], "date": day})
@@ -826,6 +891,21 @@ async def run_smoke(isolation: Path):
         assert plugin.store.data["personas"][neighbor["id"]] == neighbor_before
         assert all(plugin.store.data[key] == value for key, value in preserved.items())
         await request_api("queue", "POST", {"umo": umo, "action": "clear"})
+        # The real persona manager stores a corrected persona text. Hand-made
+        # plans move to it and the whole earlier plan stays restorable.
+        birthday = {"id": "birthday", "title": "离线生日", "month": 5, "day": 1}
+        await request_api("recurrences-save", "POST", {"persona_id": neighbor["id"], "rules": [birthday]})
+        await request_api("save", "POST", {"persona_id": neighbor["id"], "date": yesterday, "kind": "day",
+            "value": {"summary": "邻居的手工安排", "slots": copy.deepcopy(current_plan["slots"])}})
+        await personas.update_persona(neighbor["id"], system_prompt=neighbor["prompt"] + "喜欢散步。")
+        neighbor = await plugin._persona(neighbor["id"])
+        await plugin.ensure(neighbor, day=day)
+        moved = plugin.store.data["personas"][neighbor["id"]]
+        assert moved["key"] == neighbor["key"] and moved["profile"] and moved["recurrences"][0]["title"] == "离线生日"
+        assert moved["days"][yesterday]["summary"] == "邻居的手工安排"
+        snapshots = (await request_api("history", payload={"persona_id": neighbor["id"]}))["entries"]
+        assert [item["can_restore"] for item in snapshots if item["kind"] == "persona"] == [True]
+        checks.append("real persona text edit keeps hand-made rules and days, with a restorable snapshot of the earlier plan")
         checks.append("native checksummed backup create/list + redacted share export + reviewed persona-only restore preserves queues, incident ledger and other role")
 
         await plugin.ensure_diary(persona, yesterday, umo, force=True)

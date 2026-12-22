@@ -124,6 +124,8 @@ class MaintenanceMixin:
             for kind in ("days", "calendars"):
                 for key, row in restored.get(kind, {}).items():
                     row["revision"] = max(row.get("revision", 0), current.get(kind, {}).get(key, {}).get("revision", 0)) + 1
+            if restored.get("profile"):
+                restored["profile_origin"] = "manual"
             snapshot_id = self._commit_edit(persona, current, restored, "import", clear_adjustments=True)
             self.import_previews.pop(token, None)
         self._clear_failures()

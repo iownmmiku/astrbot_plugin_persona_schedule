@@ -19,14 +19,42 @@ HISTORY_LIMIT = 20
 HISTORY_BYTES = 8 * 1024 * 1024
 SNAPSHOT_BYTES = 2 * 1024 * 1024
 LABELS = {"profile": "编辑档案与周表前", "calendar": "编辑年度活动前", "day": "编辑当天日程前",
-          "recurrences": "编辑重复活动前", "restore": "恢复快照前", "import": "导入安排前"}
+          "recurrences": "编辑重复活动前", "restore": "恢复快照前", "import": "导入安排前",
+          "persona": "修改人设前"}
 
 
 def _record_for_edit(records, persona):
-    record = records.get(persona["id"])
-    if not record or record.get("key") != persona["key"]:
-        record = {"key": persona["key"], "profile": None, "calendars": {}, "days": {}, "locked_days": {}}
+    """An editable copy of the persona's plans, bound to its current text.
+
+    After the persona text changed, plans written by the model no longer fit
+    and are left out. Whatever the user wrote by hand carries over.
+    """
+    saved = records.get(persona["id"]) or {}
+    if saved.get("key") == persona["key"]:
+        return copy.deepcopy(saved)
+    record = {"key": persona["key"], "profile": None,
+              "calendars": {year: row for year, row in saved.get("calendars", {}).items()
+                            if row.get("origin") == "manual"
+                            or any(event.get("origin") == "manual" for event in row.get("events", []))},
+              "days": {day: row for day, row in saved.get("days", {}).items() if row.get("origin") == "manual"},
+              "locked_days": saved.get("locked_days", {})}
+    if saved.get("recurrences"):
+        record["recurrences"] = saved["recurrences"]
+    if saved.get("profile") and saved.get("profile_origin") == "manual":
+        record.update(profile=saved["profile"], profile_origin="manual")
     return copy.deepcopy(record)
+
+
+def mark_manual_profiles(data):
+    """Once, recognise profiles edited by hand before that was recorded."""
+    if data.get("profile_origin_migrated"):
+        return
+    for pid, record in data["personas"].items():
+        if record.get("profile") and any(
+                row.get("kind") == "profile" and row.get("persona_key") == record.get("key")
+                for row in data.get("edit_history", {}).get(pid, [])):
+            record["profile_origin"] = "manual"
+    data["profile_origin_migrated"] = True
 
 
 def _changes(before, after):
@@ -80,6 +108,21 @@ class WorkbenchMixin:
         self.store.history_changed()
         return entry["id"]
 
+    def _archive_persona_change(self, persona, after=None):
+        """Keep the whole plan restorable before a new persona text replaces it."""
+        saved = self.store.data["personas"].get(persona["id"])
+        if (not saved or saved.get("key") == persona["key"]
+                or not any(saved.get(key) for key in ("profile", "calendars", "days", "recurrences"))):
+            return False
+        try:
+            # Bound to the new text, so the user can bring it back there.
+            self._archive_edit(persona, {**saved, "key": persona["key"]}, "persona", after=after)
+        except ValueError:
+            self.store.log(f"{persona['id']} 的旧安排过大，未能保存修改人设前的快照", defer=True)
+            return False
+        self.store.log(f"{persona['id']} 的人设已修改；修改前的整体安排已留存，可在「预演与撤销」恢复", defer=True)
+        return True
+
     def _commit_edit(self, persona, record_before, record_after, kind, day="", *, clear_adjustments=False):
         """Commit record/history together; a failed atomic file write rolls memory back."""
         pid, records = persona["id"], self.store.data["personas"]
@@ -90,6 +133,7 @@ class WorkbenchMixin:
         removed = {}
         previous_incidents = copy.deepcopy(self.store.data.get("incidents", {}))
         try:
+            self._archive_persona_change(persona, record_before)
             snapshot_id = self._archive_edit(persona, record_before, kind, day, record_after)
             affected = None
             if record_before.get("profile") == record_after.get("profile"):
@@ -266,7 +310,7 @@ class WorkbenchMixin:
             raise ValueError("预演期间人设或日程已变化，请重新预演；未修改实际日程")
         if edit_token != self._edit_token(persona):
             raise ValueError("预演期间突发情况已变化，请重新预演；未修改实际日程")
-        has_queue = bool(matched and self.store.data["queues"].get(umo))
+        has_queue = bool(matched and self._waiting_queue(env))
         would_queue = controlled and (effective["status"] != "free" or has_queue)
         reason = ("忙碌时静默，恢复联系后合并补回" if effective["status"] == "busy" else
                   "半忙时延迟合并简短回复" if effective["status"] == "slow" else

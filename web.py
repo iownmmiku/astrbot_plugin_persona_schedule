@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from astrbot.api import logger
 
-from .core import (NAME, active_events, allowed, field, maybe_await, minute, slot_at, slow_bounds, validate_events,
+from .core import (NAME, active_events, active_rows, allowed, field, maybe_await, minute, release_rows, slot_at, slow_bounds, validate_events,
                    validate_profile, validate_settings, validate_slots)
 from .diary_context import material_summary, prune_materials, select_materials
 from .generator import is_chat_provider
@@ -116,7 +116,7 @@ class WebMixin:
             record = {}
         profile = record.get("profile")
         result = {"next_contact_at": None, "current_status": "unknown", "current_activity": "尚未生成当天日程",
-                  "queue_count": sum(len(q["messages"]) for q in self.store.data["queues"].values()
+                  "queue_count": sum(len(active_rows(q)) for q in self.store.data["queues"].values()
                       if record.get("key") == q["persona_key"]),
                   "slow_min_seconds": self.store.settings["slow_min_seconds"],
                   "slow_max_seconds": self.store.settings["slow_max_seconds"]}
@@ -229,6 +229,7 @@ class WebMixin:
         queues = [{"umo": u, "count": len(q["messages"]), "dropped": q["dropped"], "expired": q.get("expired", 0), "due": q["due"],
                    "persona_id": next((pid for pid, record in self.store.data["personas"].items() if record["key"] == q["persona_key"]), ""),
                    "send_status": self.health.get(u, {}).get("status", "unverified"),
+                   "held": len(q["messages"]) - len(active_rows(q)), "held_reason": q.get("held_reason", ""),
                    "delivery": q["delivery"], "reason": q["reason"]} for u, q in self.store.data["queues"].items()]
         return {"settings": settings, "personas": options, "sessions": list(sessions.values()),
                 "model_runtime": self.generator.runtime.snapshot(), "storage_metrics": self.store.storage_metrics(),
@@ -273,7 +274,7 @@ class WebMixin:
         year = self._year(day)
         record = _record_for_edit(self.store.data["personas"], persona)
         return {"persona_id": persona["id"], "profile": record["profile"],
-                "calendar": record["calendars"].get(str(year)), "day": self._cached_schedule(persona, day),
+                "calendar": record["calendars"].get(str(year)), "day": self._cached_schedule(persona, day) or record["days"].get(day),
                 "base_day": record["days"].get(day), "edit_token": self._edit_token(persona)}
 
     async def web_diary(self, payload):
@@ -390,7 +391,7 @@ class WebMixin:
             if kind == "profile":
                 profile = validate_profile(payload.get("value"))
                 self._preserve_locks(record, record["days"])
-                record["profile"] = profile
+                record.update(profile=profile, profile_origin="manual")
                 record["calendars"], record["days"] = {}, {}
             elif kind == "calendar":
                 year = self._year(str(payload.get("date", "")))
@@ -432,9 +433,7 @@ class WebMixin:
 
     async def web_recurrences(self, payload):
         persona = await self._persona(str(payload.get("persona_id", "")))
-        record = self.store.data["personas"].get(persona["id"], {})
-        if record.get("key") != persona["key"]:
-            record = {}
+        record = _record_for_edit(self.store.data["personas"], persona)
         if payload.get("date"):
             year = self._year(str(payload["date"]))
         elif payload.get("year") is not None:
@@ -497,6 +496,7 @@ class WebMixin:
             queue = self.store.data["queues"].get(umo)
             if queue is None:
                 raise ValueError("队列不存在")
+            release_rows(queue)
             queue.update(delivery="pending", due=time.time(), retry_after=0, reason="")
             self.failures.pop(umo, None)
         else:

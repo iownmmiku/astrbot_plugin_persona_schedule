@@ -94,6 +94,50 @@ def field(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+def _spoken_text(content) -> str:
+    """Visible text of one stored message; media is only marked, never resent."""
+    if isinstance(content, str):
+        return content.strip()
+    lines = []
+    for part in content if isinstance(content, list) else ():
+        kind = part.get("type") if isinstance(part, dict) else None
+        value = {"image_url": "[图片]", "audio_url": "[音频]"}.get(kind)
+        if kind == "text" and isinstance(part.get("text"), str):
+            value = part["text"].strip()
+        # AstrBot already writes the same marker for a message without text.
+        if value and not (kind != "text" and value in lines):
+            lines.append(value)
+    return "\n".join(lines)
+
+
+def recent_dialogue(history, limit=12) -> list[dict]:
+    """Last spoken user/assistant messages of an AstrBot conversation history.
+
+    AstrBot stores content as a string or as a list of parts, and keeps tool
+    rows, hidden reasoning and WebChat checkpoints in between. Those must
+    neither reach the model nor use up the limit.
+    """
+    if isinstance(history, str):
+        try:
+            history = json.loads(history)
+        except ValueError:
+            return []
+    rows = []
+    for row in reversed(history if isinstance(history, list) else []):
+        role = row.get("role") if isinstance(row, dict) else None
+        content = _spoken_text(row.get("content")) if role in ("user", "assistant") else ""
+        if not content:
+            continue
+        if role == "assistant" and rows and rows[-1]["role"] == "assistant":
+            # Text before and after a tool call belongs to the same answer.
+            rows[-1]["content"] = content + "\n" + rows[-1]["content"]
+        elif len(rows) >= limit:
+            break
+        else:
+            rows.append({"role": role, "content": content})
+    return rows[::-1]
+
+
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:24]
 
@@ -379,6 +423,39 @@ def validate_settings(payload, previous):
     return result
 
 
+def active_rows(queue) -> list[dict]:
+    """Queued messages still waiting for a reply, without those set aside."""
+    return [row for row in queue["messages"] if not row.get("held")]
+
+
+def settle_queue(queue):
+    """Let the queue status describe its waiting messages, or else the held ones."""
+    if active_rows(queue):
+        queue.update(delivery="pending", reason="")
+    else:
+        queue.update(delivery=queue.get("held_state", "uncertain"), reason=queue.get("held_reason", ""))
+
+
+def hold_rows(queue, state, reason, ids=None):
+    """Set messages aside for manual review instead of blocking the session.
+
+    They are never sent again on their own; messages arriving later form a new
+    batch. ``ids`` limits this to one batch, otherwise every message is held.
+    """
+    for row in queue["messages"]:
+        if ids is None or row.get("id") in ids:
+            row["held"] = True
+    queue.update(held_state=state, held_reason=reason)
+    settle_queue(queue)
+
+
+def release_rows(queue, ids=None):
+    """Put held messages back into the waiting batch."""
+    for row in queue["messages"]:
+        if ids is None or row.get("id") in ids:
+            row.pop("held", None)
+
+
 class Store:
     """Small atomic snapshots; all callers mutate on AstrBot's event loop."""
 
@@ -424,9 +501,14 @@ class Store:
             self._load_history()
         for queue in self.data["queues"].values():
             queue.setdefault("expired", 0)
+            held = {row.get("id") for row in queue["messages"] if row.get("held")}
             if queue.get("delivery") == "sending":
-                queue["delivery"] = "uncertain"
-                queue["reason"] = "上次发送期间进程退出，需人工核对是否已送达"
+                # The batch in flight is marked before sending. Older versions
+                # did not mark it, so all their messages need a check.
+                hold_rows(queue, "uncertain", "上次发送期间进程退出，需人工核对是否已送达", held or None)
+            elif not held and (queue.get("delivery") == "uncertain" or queue.get("delivery") == "paused"
+                               and (self.data.get("recovery_info") or {}).get("requires_review")):
+                hold_rows(queue, queue["delivery"], queue.get("reason", ""))
         self.save()
 
     @property
@@ -535,6 +617,8 @@ class Store:
                      "due": due, "messages": [], "dropped": 0, "expired": 0,
                      "delivery": "pending", "reason": ""}
             self.data["queues"][umo] = queue
+        if not active_rows(queue):
+            queue["due"] = due  # A new batch; held messages keep no timer.
         # Never postpone a slow reply just because another message arrives.
         if state == "busy":
             queue["due"] = max(queue["due"], due)
@@ -542,6 +626,8 @@ class Store:
             queue["due"] = min(queue["due"], due)
         queue["messages"].append({"id": uuid.uuid4().hex, "at": now, "sender": title[:100],
                                   "text": message[:4000], "activity": activity[:200], "status": state})
+        if queue["delivery"] != "sending" and queue["delivery"] != "pending":
+            settle_queue(queue)
         excess = max(0, len(queue["messages"]) - self.settings["queue_limit"])
         if excess:
             queue["messages"] = queue["messages"][excess:]
@@ -576,6 +662,8 @@ class Store:
                 self.data["queues"].pop(origin, None)
                 changed = True
                 continue
+            if expired and queue["delivery"] == "pending" and not active_rows(queue):
+                settle_queue(queue)
             created_at = min(row["at"] for row in remaining)
             if queue["created_at"] != created_at:
                 queue["created_at"] = created_at
@@ -592,8 +680,7 @@ class Store:
             return
         queue["messages"] = [r for r in queue["messages"] if r["id"] not in ids]
         if queue["messages"]:
-            queue["delivery"] = "pending"
-            queue["reason"] = ""
+            settle_queue(queue)
             queue["created_at"] = min(row["at"] for row in queue["messages"])
         else:
             self.data["queues"].pop(umo, None)

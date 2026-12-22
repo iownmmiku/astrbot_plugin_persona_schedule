@@ -558,3 +558,15 @@ test('confirmed recovery becomes an informational record and absent recovery sta
   h.run('state.storage_metrics={};');h.ui.renderRecovery();
   assert.equal(h.element('backup-recovery').hidden,true);assert.equal(h.element('diagnostic-recovery').hidden,true);
 });
+
+test('a queue with held messages shows them next to the new batch', () => {
+  const h=harness();
+  h.run(`state.queues=[{umo:'qq:FriendMessage:1',count:3,held:2,held_reason:'请核对是否送达',due:0,delivery:'pending',reason:'',send_status:'uncertain'}];renderQueues();`);
+  const mixed=h.run(`$('queue-list').innerHTML`);
+  assert.match(mixed,/等待可联系/);
+  assert.match(mixed,/其中 2 条留待核对，不影响新消息：请核对是否送达/);
+  h.run(`state.queues=[{umo:'qq:FriendMessage:1',count:2,held:2,held_reason:'请核对是否送达',due:0,delivery:'uncertain',reason:'请核对是否送达',send_status:'uncertain'}];renderQueues();`);
+  const held=h.run(`$('queue-list').innerHTML`);
+  assert.equal(held.split('请核对是否送达').length,2);
+  assert.doesNotMatch(held,/其中/);
+});

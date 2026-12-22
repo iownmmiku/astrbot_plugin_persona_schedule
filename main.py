@@ -17,15 +17,16 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .core import (DEFAULTS, LABELS, NAME, Store, maybe_await, active_events, allowed, digest, field,
-                   merge_locked_slots, slow_bounds, slot_at, validate_settings, weekly_for_day)
+from .core import (DEFAULTS, LABELS, NAME, Store, maybe_await, active_events, active_rows, allowed, digest, field,
+                   hold_rows, merge_locked_slots, release_rows, settle_queue, slow_bounds, slot_at, validate_settings, weekly_for_day)
 from .generator import Generator
 from .commands import is_command_event
+from .reply_scope import addressed_to_ai, ai_enabled, has_content
 from .adaptive import adjustment_summary
 from .interaction import InteractionMixin
 from .recurrence import apply_recurrences, is_recurring_event
 from .diary_context import add_material, bind_initial_material, chat_enabled, material_summary, prune_materials, select_materials
-from .workbench import WorkbenchMixin, _record_for_edit
+from .workbench import WorkbenchMixin, _record_for_edit, mark_manual_profiles
 from .maintenance import MaintenanceMixin
 from .incidents import IncidentMixin
 from .web import WebMixin
@@ -54,7 +55,7 @@ def history_length(conversation):
     return len(history) if isinstance(history, list) else None
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.13")
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.14")
 class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -64,6 +65,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         if self.store.data.get("recovery_info", {}).get("requires_review"):
             self.store.settings["enabled"] = False
         prune_materials(self.store, time.time())
+        mark_manual_profiles(self.store.data)
         self.store.save()
         self.generator = Generator(context, self.store)
         self.persona_locks, self.session_locks = {}, {}
@@ -125,6 +127,18 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
 
     def _lock(self, mapping, key):
         return mapping.setdefault(key, asyncio.Lock())
+
+    def _waiting_queue(self, env):
+        """The queue this chat must wait behind, if any.
+
+        Messages held for manual review and those of another conversation or
+        persona stay stored, but never keep the current chat from replying.
+        """
+        queue = self.store.data["queues"].get(env["umo"])
+        if (not queue or (queue["cid"], queue["persona_key"]) != (env["cid"], env["persona"]["key"])
+                or queue["delivery"] != "sending" and not active_rows(queue)):
+            return None
+        return queue
 
     def _interaction_allowed(self, umo):
         return allowed(self.store.settings, umo)
@@ -199,15 +213,6 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 persona = self._persona_data(await maybe_await(manager_persona.get_default_persona_v3(umo)))
         return {"umo": umo, "cid": cid or "", "persona": persona,
                 "conversation": conversation, "platform": platform_name}
-
-    def _record(self, persona):
-        records = self.store.data["personas"]
-        record = records.get(persona["id"])
-        if not record or record["key"] != persona["key"]:
-            record = {"key": persona["key"], "profile": None, "calendars": {}, "days": {}, "locked_days": {}}
-            records[persona["id"]] = record
-        record.setdefault("locked_days", {})
-        return record
 
     def _preserve_locks(self, record, days):
         archive = record.setdefault("locked_days", {})
@@ -301,22 +306,51 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 if digest(records.get(persona["id"])) != fingerprint:
                     raise ValueError("生成期间日程已变化，已取消旧模型调用，请重试")
 
-            original = previous if previous and previous.get("key") == persona["key"] else {}
+            replaced = bool(previous) and previous.get("key") != persona["key"]
+            original = previous if previous and not replaced else {}
             record = _record_for_edit(records, persona)
             record.setdefault("locked_days", {})
-            changed = bool(force)
+            changed = bool(force) or replaced
+
+            def commit(value):
+                """Store the plan and, after a persona edit, its undo snapshot."""
+                histories = self.store.data.get("edit_history")
+                saved_history = None if histories is None else dict(histories)
+                self._archive_persona_change(persona, value)
+                records[persona["id"]] = value
+                try:
+                    self.store.save()
+                except Exception:
+                    if previous is None:
+                        records.pop(persona["id"], None)
+                    else:
+                        records[persona["id"]] = previous
+                    if saved_history is None:
+                        self.store.data.pop("edit_history", None)
+                    else:
+                        self.store.data["edit_history"] = saved_history
+                    self.store.history_changed()
+                    raise
+
             if force == "profile":
                 self._preserve_locks(record, record["days"])
                 record.update(profile=None, calendars={}, days={})
+                record.pop("profile_origin", None)
             if record["profile"] is None:
                 stage("profile", 15, "分析人设与每周生活节奏")
                 async with self.generation_slots:
                     if inactive():
                         return None
                     record["profile"] = await self.generator.profile(persona, umo, before_generate=check_generation)
-                old_weekly = (original.get("profile") or {}).get("weekly", [])
+                # Locked weekly rows are the user's own, also after a persona edit.
+                old_weekly = ((previous or {}).get("profile") or {}).get("weekly", [])
                 record["profile"]["weekly"] = merge_locked_slots(record["profile"]["weekly"], old_weekly, weekly=True)
                 changed = True
+                timezone = record["profile"]["timezone"]
+                today = datetime.now(ZoneInfo(timezone)).date().isoformat()
+                for kept_day, kept in record["days"].items():
+                    if kept_day >= today:
+                        kept["timezone"] = timezone
                 if not original.get("profile"):
                     # First-time setup: keep the new weekly profile even if the
                     # yearly calendar fails, so a retry resumes from there. A
@@ -325,15 +359,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     if digest(records.get(persona["id"])) != fingerprint:
                         raise ValueError("生成期间日程已变化，已保留最新安排，请重试")
                     staged = copy.deepcopy(record)
-                    records[persona["id"]] = staged
-                    try:
-                        self.store.save()
-                    except Exception:
-                        if previous is None:
-                            records.pop(persona["id"], None)
-                        else:
-                            records[persona["id"]] = previous
-                        raise
+                    commit(staged)
                     previous, fingerprint = staged, digest(staged)
             profile = record["profile"]
             now = datetime.now(ZoneInfo(profile["timezone"]))
@@ -418,14 +444,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     for origin, adjustment in list(self.adjustments.items()):
                         if adjustment.get("persona_key") == persona["key"]:
                             self.adjustments.pop(origin)
-                records[persona["id"]] = record
                 try:
-                    self.store.save()
+                    commit(record)
                 except Exception:
-                    if previous is None:
-                        records.pop(persona["id"], None)
-                    else:
-                        records[persona["id"]] = previous
                     self.store.data["incidents"] = previous_incidents
                     self.adjustments.clear()
                     self.adjustments.update(previous_adjustments)
@@ -679,12 +700,14 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         # save (such as queueing this message) persists them.
         self.store.save_soon()
 
-    def _control(self, event):
+    def _config(self, umo):
         try:
-            config = self.context.get_config(event.unified_msg_origin)
+            return self.context.get_config(umo) or {}
         except Exception:
-            config = {}
-        return is_command_event(event, config)
+            return {}
+
+    def _control(self, event):
+        return is_command_event(event, self._config(event.unified_msg_origin))
 
     def _report_failure(self, key, exc):
         # Provider exceptions may contain credentials; expose only the type.
@@ -767,7 +790,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 return None
             slot, end = slot_at(schedule, now)
             slot = self._effective_slot(env, schedule, slot, now)
-            queue = self.store.data["queues"].get(umo)
+            queue = self._waiting_queue(env)
             slot = self._maybe_glance(event, env, schedule, slot, queue)
             if slot["status"] == "free" and queue is None:
                 event.set_extra(NAME + ":checked_context", {"umo": umo, "cid": env["cid"],
@@ -853,8 +876,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         history while keeping its ID, so the ID check alone cannot see it.
         """
         queue = self.store.data["queues"].get(umo)
-        if not queue or conversation is None or queue.get("delivery") == "sending":
-            return queue
+        if (not queue or conversation is None or queue.get("delivery") == "sending"
+                or field(conversation, "cid", queue["cid"]) != queue["cid"]):
+            return queue  # A new, still empty conversation says nothing about the old one.
         length = history_length(conversation)
         if length is None:  # unknown, never a reason to drop messages
             return queue
@@ -871,7 +895,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-100)
     async def intercept_message(self, event: AstrMessageEvent):
-        if not (event.is_private_chat() or event.is_at_or_wake_command):
+        if not event.is_at_or_wake_command:
             return
         if self._control(event):
             # Runs after AstrBot's own command handlers. /reset may empty the
@@ -879,14 +903,21 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             # being generated must not become diary material afterwards.
             umo = event.unified_msg_origin
             self.command_counts[umo] = self.command_counts.get(umo, 0) + 1
-        await self._intercept(event, shared=True)
+            return
+        if not allowed(self.store.settings, event.unified_msg_origin):
+            return
+        # What AstrBot would leave unanswered must not be answered later either.
+        config = self._config(event.unified_msg_origin)
+        if (has_content(event) and addressed_to_ai(event, config)
+                and await ai_enabled(config, event.unified_msg_origin)):
+            await self._intercept(event, shared=True)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-90)
     async def capture_diary_input(self, event: AstrMessageEvent, *, shared=True):
         """Record only text addressed to the bot in an explicit diary whitelist."""
         if (not chat_enabled(self.store.settings, event.unified_msg_origin)
                 or event.get_extra(NAME + ":diary_capture", None) or self._control(event)
-                or not (event.is_private_chat() or event.is_at_or_wake_command)):
+                or not (event.is_at_or_wake_command or not shared and event.is_private_chat())):
             return
         value = getattr(event, "message_str", "")
         if not isinstance(value, str) or not value.strip():
@@ -998,8 +1029,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             return
         slot, end = slot_at(schedule, now)
         slot = self._effective_slot(env, schedule, slot, now)
-        slot = self._maybe_glance(event, env, schedule, slot, self.store.data["queues"].get(env["umo"]))
-        if slot["status"] != "free" or self.store.data["queues"].get(env["umo"]):
+        queue = self._waiting_queue(env)
+        slot = self._maybe_glance(event, env, schedule, slot, queue)
+        if slot["status"] != "free" or queue:
             clear_request()
             row_id = self._queue_schedule_message(event, env, slot, end)
             await self._attach_queue_images(event, env["umo"], row_id)
@@ -1087,6 +1119,8 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             try:
                 self.store.prune_expired(time.time(), umo)
                 queue = self.store.data["queues"].get(umo)
+                if queue and not active_rows(queue):
+                    queue = None  # Only messages held for manual review.
                 if not queue and not self._notice_possible(umo):
                     # Nothing queued and no recent conversation to notify:
                     # skip resolving persona/conversation for idle sessions.
@@ -1094,17 +1128,16 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 env = await self.environment(umo, session["platform"])
                 if not env:
                     if queue:
-                        queue.update(delivery="paused", reason="当前未启用人设")
-                        self.store.save()
+                        self._pause_queue(queue, "当前未启用人设，恢复后继续补回")
                     return
                 # Persist the resolved current persona so a switch takes effect.
                 session["persona_id"] = env["persona"]["id"]
                 session["cid"] = env["cid"]
                 if queue and (queue["persona_key"] != env["persona"]["key"] or queue["cid"] != env["cid"]):
-                    queue.update(delivery="paused", reason="对话或人设已切换，请清除旧队列")
-                    self.store.save()
-                    return
-                queue = self._drop_queue_after_reset(umo, env["conversation"])
+                    self._pause_queue(queue, "对话或人设已切换，切换回来后继续补回，也可以清除")
+                    queue = None
+                elif queue:
+                    queue = self._drop_queue_after_reset(umo, env["conversation"])
                 if not queue:
                     record = self.store.data["personas"].get(env["persona"]["id"], {})
                     profile = record.get("profile")
@@ -1114,10 +1147,17 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                         if schedule:
                             await self._maybe_transition_notice(env, profile, schedule)
                     return
-                if queue["delivery"] in {"uncertain", "paused", "sending"}:
+                if queue["delivery"] == "sending":
                     return
+                if queue["delivery"] != "pending":
+                    # Paused before anything was sent, and the same persona and
+                    # conversation are back. Held messages stay held.
+                    settle_queue(queue)
+                    self.store.save()
                 profile, _, schedule = await self.ensure(env["persona"], umo)
                 if queue.get("retry_after", 0) > time.time():
+                    return
+                if not await self._ai_available(umo, queue):
                     return
                 now = datetime.now(ZoneInfo(profile["timezone"]))
                 slot, end = slot_at(schedule, now)
@@ -1139,14 +1179,25 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     self._send_health(umo, "failed", error=type(exc).__name__, verified=False)
                 self._report_failure(umo, exc)
 
+    async def _ai_available(self, umo, queue):
+        """Messages wait while the administrator has switched AI off here."""
+        reason = "AstrBot 已关闭这里的 AI 回复，重新开启后再补回"
+        enabled = await ai_enabled(self._config(umo), umo)
+        if enabled == (queue["reason"] == reason):
+            queue["reason"] = "" if enabled else reason
+            self.store.save_soon()
+        return enabled
+
+    def _pause_queue(self, queue, reason):
+        if (queue["delivery"], queue["reason"]) != ("paused", reason):
+            queue.update(delivery="paused", reason=reason)
+            self.store.save()
+
     async def _deliver(self, env, profile, schedule, slot, queue):
         umo = env["umo"]
-        messages = copy.deepcopy(queue["messages"])
+        messages = copy.deepcopy(active_rows(queue))
         ids = {r["id"] for r in messages}
-        history = field(env["conversation"], "history", "[]") or []
-        if isinstance(history, str):
-            history = json.loads(history)
-        contexts = history[-12:] if isinstance(history, list) else []
+        contexts = self._history(env)
         images, prompt_rows = [], []
         for row in messages:
             paths = image_paths(self.media_dir, [row])
@@ -1167,8 +1218,10 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         reply = reply[:1200]
         # Recheck permissions, persona, conversation and time *after* model wait.
         self.store.prune_expired(time.time(), umo)
+        available = await self._ai_available(umo, queue)
         current = await self.environment(umo, env["platform"])
-        if not allowed(self.store.settings, umo) or self.store.data["queues"].get(umo) is not queue:
+        if (not available or not allowed(self.store.settings, umo)
+                or self.store.data["queues"].get(umo) is not queue):
             self._send_health(umo, "deferred")
             return
         if not ids.issubset({row["id"] for row in queue["messages"]}):
@@ -1182,9 +1235,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         if self._drop_queue_after_reset(umo, current["conversation"]) is not queue:
             self._send_health(umo, "deferred")
             return
-        record = self._record(current["persona"])
-        current_profile = record["profile"]
-        if current_profile is None:
+        record = self.store.data["personas"].get(current["persona"]["id"], {})
+        current_profile = record.get("profile")
+        if record.get("key") != current["persona"]["key"] or not current_profile:
             self._send_health(umo, "deferred")
             return
         now = datetime.now(ZoneInfo(current_profile["timezone"]))
@@ -1203,17 +1256,26 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         if digest(current_schedule) != digest(schedule) or current_slot != slot or queue["due"] > time.time():
             self._send_health(umo, "deferred")
             return
+        # Marked before sending, so a crash here never sends this batch twice.
+        hold_rows(queue, "uncertain", "平台发送发生异常，请核对是否送达；不会自动重复发送", ids)
         queue["delivery"] = "sending"
-        self._send_health(umo, "sending")
-        self.store.save()
+        try:
+            self._send_health(umo, "sending")
+        except Exception:
+            release_rows(queue, ids)  # Nothing was sent; try again later.
+            settle_queue(queue)
+            raise
         try:
             sent = await self.context.send_message(umo, MessageChain().message(reply))
         except Exception as exc:
-            queue.update(delivery="uncertain", reason="平台发送发生异常，请核对是否送达；不会自动重复发送")
+            # The platform may or may not have delivered it. Only this batch
+            # waits for a manual check; the session keeps talking.
+            settle_queue(queue)
             self._send_health(umo, "uncertain", error=type(exc).__name__, verified=False)
-            self.store.save()
+            self.store.log("补回消息发送结果不确定，这批留言已留待核对，之后的消息照常处理", defer=True)
             return
         if sent is False:
+            release_rows(queue, ids)
             queue.update(delivery="pending", due=time.time() + 300, retry_after=time.time() + 300,
                          reason="平台未匹配，5 分钟后重试")
             self._send_health(umo, "unmatched", error="未匹配可主动发送的平台", verified=False)

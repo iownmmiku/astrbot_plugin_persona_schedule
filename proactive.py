@@ -125,7 +125,7 @@ class ProactiveMixin:
         settings, umo = self.store.settings, env["umo"]
         if not settings.get("enabled") or not settings.get("proactive_enabled") or not allowed(settings, umo):
             return "disabled"
-        if self.store.data["queues"].get(umo):
+        if self._waiting_queue(env):
             return "queued"
         if plan["sent"] >= settings["proactive_daily_max"]:
             return "limit"

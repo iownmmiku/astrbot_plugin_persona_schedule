@@ -98,7 +98,7 @@ async def run_smoke(isolation: Path):
 
         async def text_chat(self, prompt=None, system_prompt=None, model=None, **kwargs):
             self.calls.append({"model": model, "system_prompt": system_prompt, "prompt": prompt,
-                               "image_urls": kwargs.get("image_urls")})
+                               "image_urls": kwargs.get("image_urls"), "contexts": kwargs.get("contexts")})
             slot = {"start": "00:00", "end": "24:00", "title": "旅人的休息时间", "status": "free", "note": "离线联调"}
             if "分析人设并生成" in (system_prompt or ""):
                 value = {"world_type": "original", "world_name": "离线测试世界", "countries": [],
@@ -775,6 +775,38 @@ async def run_smoke(isolation: Path):
         day_record["slots"] = saved_slots
         plugin.store.save()
         checks.append("real platform send error holds one batch; later messages chat normally and are delivered once")
+
+        # Before today's plan exists the weekly routine decides, and the plan is
+        # generated in the background. The delayed reply starts with the preset
+        # dialogue stored by the real persona manager.
+        dialogue = ["你是谁？", "只是路过的旅人。"]
+        await personas.update_persona(persona["id"], begin_dialogs=dialogue)
+        assert (await plugin._persona(persona["id"]))["key"] == persona["key"]
+        gap_record = plugin.store.data["personas"][persona["id"]]
+        saved_days, saved_weekly = copy.deepcopy(gap_record["days"]), copy.deepcopy(gap_record["profile"]["weekly"])
+        gap_record["days"].pop(day)
+        gap_record["profile"]["weekly"] = [{**busy_slots[0], "title": "睡觉", "days": list(range(1, 8))}]
+        planned = len(schedule_provider.calls)
+        early = event("零点后的留言", scope_session)
+        await plugin.intercept_message(early)
+        assert early.is_stopped() and plugin.store.data["queues"][scope_umo]["messages"][0]["activity"] == "睡觉"
+        await asyncio.wait_for(plugin.plan_tasks[persona["id"]], 10)
+        assert len(schedule_provider.calls) == planned + 1 and gap_record is not plugin.store.data["personas"][persona["id"]]
+        gap_record = plugin.store.data["personas"][persona["id"]]
+        gap_record["days"][day]["slots"] = free_slots
+        sent_before = len(recording.sent)
+        for _ in range(2):
+            await plugin._session_tick(scope_umo, scope_state)
+        assert len(recording.sent) == sent_before + 1 and scope_umo not in plugin.store.data["queues"]
+        contexts = [getattr(row, "model_dump", lambda row=row: row)() for row in reply_provider.calls[-1]["contexts"]]
+        assert [(row["role"], row["content"]) for row in contexts[:2]] == [("user", dialogue[0]), ("assistant", dialogue[1])]
+        history = await conversations.get_conversation(scope_umo, await conversations.get_curr_conversation_id(scope_umo))
+        assert dialogue[1] not in json.dumps(json.loads(history.history), ensure_ascii=False)
+        await personas.update_persona(persona["id"], begin_dialogs=[])
+        gap_record["days"], gap_record["profile"]["weekly"] = saved_days, saved_weekly
+        day_record = gap_record["days"][day]
+        plugin.store.save()
+        checks.append("weekly routine queues before today's plan exists, background plan takes over, real preset dialogue leads the delayed reply")
 
         # Two editors read one revision through the native endpoint. Only the
         # first may commit; HTTP 409 must preserve its data and the stale draft.

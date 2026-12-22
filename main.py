@@ -18,7 +18,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .core import (DEFAULTS, LABELS, NAME, Store, maybe_await, active_events, active_rows, allowed, digest, field,
-                   hold_rows, merge_locked_slots, release_rows, settle_queue, slow_bounds, slot_at, validate_settings, weekly_for_day)
+                   hold_rows, merge_locked_slots, preset_dialogs, release_rows, settle_queue, slow_bounds, slot_at, validate_settings, weekly_for_day)
 from .generator import Generator
 from .commands import is_command_event
 from .reply_scope import addressed_to_ai, ai_enabled, has_content
@@ -55,7 +55,7 @@ def history_length(conversation):
     return len(history) if isinstance(history, list) else None
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.14")
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.15")
 class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -176,7 +176,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             raise ValueError("当前没有可用的人设")
         pid = str(field(item, "persona_id") or field(item, "name") or persona_id)
         prompt = str(field(item, "system_prompt") or field(item, "prompt") or "")
-        return {"id": pid, "prompt": prompt, "key": digest({"id": pid, "prompt": prompt})}
+        # Preset dialogues only shape wording; editing them must not discard plans.
+        return {"id": pid, "prompt": prompt, "key": digest({"id": pid, "prompt": prompt}),
+                "begin_dialogs": preset_dialogs(item)}
 
     async def environment(self, umo, platform_name="", conversation=None):
         if not platform_name:
@@ -248,9 +250,9 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
 
     def _start_chat_plan(self, persona, umo):
         """Generate a missing plan in the background; the chat never waits for it."""
-        pid = persona["id"]
+        pid, retry_key = persona["id"], "chat-plan:" + persona["id"]
         task = self.plan_tasks.get(pid)
-        if task and not task.done():
+        if task and not task.done() or self.failures.get(retry_key, 0) > time.time():
             return
         if any(j["persona_id"] == pid and j["status"] == "running" for j in self.jobs.values()):
             return
@@ -261,11 +263,13 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 if result:
                     self.store.log(f"已在后台生成 {pid} 的 {result[2]['date']} 日程", defer=True)
             except Exception as exc:
-                # Pauses this session's checks for a while instead of retrying
-                # on every message; the saved weekly profile is reused later.
-                self._report_failure(umo, exc)
+                # Retry after a while, not on every message. The weekly routine
+                # carries the chats meanwhile; without one, pause this
+                # session's checks so that it keeps replying normally.
+                self._report_failure(retry_key if self._chat_plan(persona) else umo, exc)
 
-        self.store.log(f"{pid} 还没有今天的日程，已转入后台生成；生成前的消息照常回复", defer=True)
+        meanwhile = "先按每周作息判断是否方便回复" if self._chat_plan(persona) else "生成前的消息照常回复"
+        self.store.log(f"{pid} 还没有今天的日程，已转入后台生成；{meanwhile}", defer=True)
         self.plan_tasks[pid] = self._spawn(run(), "schedule-chat-plan-" + digest(pid))
 
     async def ensure(self, persona, umo="", day="", *, force="", progress=None, automatic=False):
@@ -462,6 +466,40 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             return None
         base = record.get("days", {}).get(day)
         return self.effective_schedule(persona, base, now) if base else None
+
+    def _routine_schedule(self, persona, day):
+        """The weekly routine as a stand-in for a day without a plan; never saved."""
+        record = self.store.data["personas"].get(persona["id"], {})
+        profile = record.get("profile")
+        if not day or not profile or record.get("key") != persona["key"]:
+            return None
+        try:
+            current = date.fromisoformat(day)
+            calendar = record.get("calendars", {}).get(str(current.year)) or {"events": []}
+            events = active_events(apply_recurrences(calendar, record.get("recurrences", []), current.year)["events"], day)
+            rows = weekly_for_day(profile, day)
+            if any(row.get("day_off") for row in events):
+                # No plan says how this day off is spent; a Sunday comes closest.
+                sunday = current + timedelta(days=7 - current.isoweekday())
+                rows = merge_locked_slots(weekly_for_day(profile, sunday.isoformat()), rows)
+            rows = merge_locked_slots(rows, record.get("locked_days", {}).get(day, []))
+        except (KeyError, TypeError, ValueError):
+            return None
+        return {"date": day, "timezone": profile["timezone"], "summary": "按平时的作息生活", "slots": rows,
+                "events": events, "origin": "routine", "revision": 0}
+
+    def _schedule_for(self, persona, day, now=None):
+        """What the character is doing that day, for deciding how to chat."""
+        return self._cached_schedule(persona, day, now) or self._routine_schedule(persona, day)
+
+    def _chat_plan(self, persona):
+        """(profile, today's schedule) without waiting for a model, or None."""
+        record = self.store.data["personas"].get(persona["id"], {})
+        profile = record.get("profile")
+        if record.get("key") != persona["key"] or not profile:
+            return None
+        schedule = self._schedule_for(persona, datetime.now(ZoneInfo(profile["timezone"])).date().isoformat())
+        return (profile, schedule) if schedule else None
 
     def _schedule_plans(self, now):
         settings = self.store.settings
@@ -770,12 +808,13 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 return None
             self._remember_session(env, event.get_sender_name())
             self._drop_queue_after_reset(umo, env["conversation"])
-            ready = self._ready_plan(env["persona"])
-            if ready is None:
-                # Generating a first plan can take minutes; reply normally now.
+            if self._ready_plan(env["persona"]) is None:
+                # Generating a plan can take minutes; never wait for it here.
                 self._start_chat_plan(env["persona"], umo)
-                return None
-            profile, _, schedule = ready
+            plan = self._chat_plan(env["persona"])
+            if plan is None:
+                return None  # Not even a weekly routine yet: reply normally.
+            profile, schedule = plan
             if not allowed(self.store.settings, umo):
                 return None
             now = datetime.now(ZoneInfo(profile["timezone"]))
@@ -785,7 +824,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                 return None
             profile = record.get("profile") or profile
             now = datetime.now(ZoneInfo(profile["timezone"]))
-            schedule = self._cached_schedule(env["persona"], now.date().isoformat(), now)
+            schedule = self._schedule_for(env["persona"], now.date().isoformat(), now)
             if schedule is None:
                 return None
             slot, end = slot_at(schedule, now)
@@ -1022,7 +1061,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             event.stop_event()
             return
         now = datetime.now(ZoneInfo(profile["timezone"]))
-        schedule = self._cached_schedule(env["persona"], now.date().isoformat(), now)
+        schedule = self._schedule_for(env["persona"], now.date().isoformat(), now)
         if schedule is None:
             clear_request()
             event.stop_event()
@@ -1143,7 +1182,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     profile = record.get("profile")
                     if profile and record.get("key") == env["persona"]["key"]:
                         day = datetime.now(ZoneInfo(profile["timezone"])).date().isoformat()
-                        schedule = self._cached_schedule(env["persona"], day)
+                        schedule = self._schedule_for(env["persona"], day)
                         if schedule:
                             await self._maybe_transition_notice(env, profile, schedule)
                     return
@@ -1154,7 +1193,13 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     # conversation are back. Held messages stay held.
                     settle_queue(queue)
                     self.store.save()
-                profile, _, schedule = await self.ensure(env["persona"], umo)
+                plan = self._chat_plan(env["persona"])
+                if plan is None:
+                    profile, _, schedule = await self.ensure(env["persona"], umo)
+                else:
+                    profile, schedule = plan
+                    if self._ready_plan(env["persona"]) is None:
+                        self._start_chat_plan(env["persona"], umo)
                 if queue.get("retry_after", 0) > time.time():
                     return
                 if not await self._ai_available(umo, queue):
@@ -1171,6 +1216,13 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
                     return
                 if slot["status"] == "free":
                     queue["due"] = min(queue["due"], time.time())
+                else:
+                    # A wait set by an earlier plan, such as the end of a busy
+                    # slot that is gone now, must not outlast a slow reply.
+                    latest = time.time() + slow_bounds(slot, self.store.settings)[1]
+                    if queue["due"] > latest:
+                        queue["due"] = latest
+                        self.store.save()
                 if queue["due"] > time.time():
                     return
                 await self._deliver(env, profile, schedule, slot, queue)
@@ -1241,7 +1293,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
             self._send_health(umo, "deferred")
             return
         now = datetime.now(ZoneInfo(current_profile["timezone"]))
-        current_schedule = self._cached_schedule(current["persona"], now.date().isoformat(), now)
+        current_schedule = self._schedule_for(current["persona"], now.date().isoformat(), now)
         if current_schedule is None:
             self._send_health(umo, "deferred")
             return

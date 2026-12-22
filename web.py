@@ -124,12 +124,13 @@ class WebMixin:
             return result
         now = datetime.now(ZoneInfo(profile["timezone"]))
         persona = {"id": persona_id, "key": record.get("key")}
-        schedule = self._cached_schedule(persona, now.date().isoformat(), now)
+        schedule = self._schedule_for(persona, now.date().isoformat(), now)
         if not schedule:
             return result
         slot, _ = slot_at(schedule, now)
         low, high = slow_bounds(slot, self.store.settings)
-        result.update(current_status=slot["status"], current_activity=slot["title"],
+        stand_in = "（暂按每周作息）" if schedule.get("origin") == "routine" else ""
+        result.update(current_status=slot["status"], current_activity=slot["title"] + stand_in,
                       slow_min_seconds=low, slow_max_seconds=high)
         if slot["status"] != "busy":
             result["next_contact_at"] = now.timestamp()
@@ -138,7 +139,7 @@ class WebMixin:
         # a future weekly template is the actual, possibly holiday-specific day.
         for offset in range(46):
             day = now.date() + timedelta(days=offset)
-            cached = self._cached_schedule(persona, day.isoformat(), now)
+            cached = self._cached_schedule(persona, day.isoformat(), now) if offset else schedule
             if not cached:
                 break
             for row in cached["slots"]:

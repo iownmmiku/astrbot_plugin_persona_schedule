@@ -5,6 +5,7 @@ source of truth; a contact exception belongs to one conversation only.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import tempfile
@@ -479,12 +480,60 @@ class InteractionFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.plugin.dialogue[UMO]["notices"])
         self.assertFalse(event.stopped)
 
+    async def chatting_near_midnight(self):
+        """An ongoing free chat at 23:55 while tomorrow's sleepy plan is still being written."""
+        self.plan["slots"] = [{"start": "00:00", "end": "24:00", "title": "自由聊天", "status": "free",
+                               "note": "", "locked": False}]
+        self.record["profile"]["weekly"] = [{"start": "00:00", "end": "24:00", "title": "睡觉", "status": "busy",
+                                             "note": "", "locked": False, "days": list(range(1, 8))}]
+        gate, generate = asyncio.Event(), self.plugin.generator.day
+
+        async def day(*args, **kwargs):
+            await gate.wait()
+            result = await generate(*args, **kwargs)
+            return {**result, "slots": [{"start": "00:00", "end": "24:00", "title": "睡觉", "status": "busy", "note": ""}]}
+
+        self.plugin.generator.day = AsyncMock(side_effect=day)
+        self.clock("23:54")
+        await self.message("今天过得怎么样")
+        self.clock("23:55")
+        return gate
+
+    async def test_reply_before_midnight_does_not_wait_for_tomorrows_plan(self):
+        gate = await self.chatting_near_midnight()
+        for clock in ("23:55", "23:56"):
+            self.clock(clock)
+            event, _ = await asyncio.wait_for(self.message(), 2)
+            self.assertFalse(event.stopped)
+        self.assertNotIn("2026-10-15", self.record["days"])
+        gate.set()
+        await self.plugin.plan_tasks["traveler"]
+        self.assertIn("2026-10-15", self.record["days"])
+        self.plugin.generator.day.assert_awaited_once()
+        # The bedtime right after midnight is still announced in advance.
+        self.clock("23:57")
+        await self.session_tick()
+        self.plugin.generator.transition_notice.assert_awaited_once()
+        self.assertEqual(len(self.ctx.sent), 1)
+
+    async def test_plan_unfinished_at_midnight_is_neither_awaited_nor_generated_twice(self):
+        gate = await self.chatting_near_midnight()
+        await asyncio.wait_for(self.message(), 2)
+        self.clock("00:01", "2026-10-15")
+        event, _ = await asyncio.wait_for(self.message("还在吗"), 2)
+        self.assertTrue(event.stopped)
+        gate.set()
+        await self.plugin.plan_tasks["traveler"]
+        self.assertIsNotNone(self.plugin._ready_plan(self.persona))
+        self.plugin.generator.day.assert_awaited_once()
+
     async def test_future_plan_failure_retains_current_busy_policy_with_separate_backoff(self):
         await self.activate()
         self.clock("23:55")
         self.plugin.dialogue[UMO]["last_inbound"] = Frozen.current.timestamp() - 60
         self.plugin.generator.day = AsyncMock(side_effect=RuntimeError("PRIVATE_PROVIDER_ERROR"))
         first, _ = await self.message("刚才还有件事没聊完")
+        await self.plugin.plan_tasks["traveler"]
         self.clock("23:56")
         second, _ = await self.message("再留一句话")
         self.assertTrue(first.stopped)
@@ -592,6 +641,7 @@ class InteractionFlowTests(unittest.IsolatedAsyncioTestCase):
             env = await original(*args, **kwargs)
             if calls == 2:
                 self.record["days"].clear()
+                self.record["profile"]["weekly"] = []  # Nor a weekly routine to stand in.
             return env
         self.plugin.environment = invalidated
         event = FakeEvent("原计划已在另一处失效")

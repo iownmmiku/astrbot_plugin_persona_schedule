@@ -40,7 +40,7 @@ class InteractionMixin:
         if not self.store.settings["adaptive_enabled"]:
             return slot
         adjustment = self.adjustments.get(env["umo"])
-        source = self._cached_schedule(env["persona"], (adjustment or {}).get("date", ""), now)
+        source = self._schedule_for(env["persona"], (adjustment or {}).get("date", ""), now)
         if adjustment and adjustment.get("source_fingerprint") and (not source or digest(source) != adjustment["source_fingerprint"]):
             return slot
         return effective_activity(slot, now, adjustment, umo=env["umo"], cid=env["cid"],
@@ -57,6 +57,29 @@ class InteractionMixin:
     @staticmethod
     def _history(env):
         return recent_dialogue(field(env.get("conversation"), "history"))
+
+    def _prepare_next_day(self, persona, umo, day):
+        """Generate tomorrow's plan in the background; the current reply never waits.
+
+        Sharing the slot of today's background plan keeps one generation per
+        persona, also when midnight passes before this one is finished.
+        """
+        pid, retry_key = persona["id"], f"future-plan:{persona['id']}:{day}"
+        task = self.plan_tasks.get(pid)
+        if (day in self.store.data["personas"].get(pid, {}).get("days", {}) or task and not task.done()
+                or self.failures.get(retry_key, 0) > time.time()):
+            return
+
+        async def run():
+            try:
+                await self.ensure(persona, umo, day)
+            except Exception as exc:
+                # Tomorrow is optional preparation. Its failure must not
+                # disable today's valid busy plan.
+                self.failures[retry_key] = time.time() + 300
+                self.store.log(f"次日日程准备失败（{type(exc).__name__}），5 分钟后重试；当天安排继续生效")
+
+        self.plan_tasks[pid] = self._spawn(run(), "schedule-next-day-" + digest(pid))
 
     async def _adaptive_interaction(self, event, env, profile, schedule, now):
         settings, umo = self.store.settings, env["umo"]
@@ -76,19 +99,9 @@ class InteractionMixin:
             # Only an ongoing real conversation prepares tomorrow near midnight.
             # Background notice checks never generate a missing plan themselves.
             tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-            if active and 0 < (tomorrow - now).total_seconds() <= settings["transition_notice_minutes"] * 60:
-                record = self.store.data["personas"].get(env["persona"]["id"], {})
-                if tomorrow.date().isoformat() not in record.get("days", {}):
-                    retry_key = f"future-plan:{env['persona']['id']}:{tomorrow.date().isoformat()}"
-                    if self.failures.get(retry_key, 0) <= time.time():
-                        try:
-                            await self.ensure(env["persona"], umo, tomorrow.date().isoformat())
-                            self.failures.pop(retry_key, None)
-                        except Exception as exc:
-                            # Tomorrow is optional background preparation. Its
-                            # failure must not disable today's valid busy plan.
-                            self.failures[retry_key] = time.time() + 300
-                            self.store.log(f"次日日程准备失败（{type(exc).__name__}），5 分钟后重试；当天安排继续生效")
+            if (active and schedule.get("origin") != "routine"  # Today's plan is still being generated.
+                    and 0 < (tomorrow - now).total_seconds() <= settings["transition_notice_minutes"] * 60):
+                self._prepare_next_day(env["persona"], umo, tomorrow.date().isoformat())
             target = self._target(env, schedule, now)
             if not target or target["slot"].get("locked"):
                 return
@@ -108,7 +121,7 @@ class InteractionMixin:
             meta["reviews"][target["token"]] = {"at": now.timestamp(), "tone": "plain", "notice": "", "active": active}
             meta["reviews"] = dict(list(meta["reviews"].items())[-24:])
             self.store.save()
-            source = self._cached_schedule(env["persona"], target["date"], now)
+            source = self._schedule_for(env["persona"], target["date"], now)
             if not source:
                 return
             fingerprint = digest(source)
@@ -118,10 +131,9 @@ class InteractionMixin:
                         target, event.message_str or "[非文本消息，未解析附件]", self._history(env), umo,
                         active_conversation=active), min(25, settings["timeout_seconds"]))
                 current = await self.environment(umo, env["platform"])
-                record = self.store.data["personas"].get(env["persona"]["id"], {})
                 if (not current or current["cid"] != env["cid"] or current["persona"]["key"] != env["persona"]["key"]
                         or not self.store.settings["adaptive_enabled"] or not self._interaction_allowed(umo)
-                        or digest(self._cached_schedule(env["persona"], target["date"])) != fingerprint):
+                        or digest(self._schedule_for(env["persona"], target["date"])) != fingerprint):
                     return
                 meta["reviews"][target["token"]].update(tone=decision["tone"], notice=decision["notice"])
                 adjustment = create_adjustment(decision, target, datetime.now(ZoneInfo(profile["timezone"])),
@@ -149,7 +161,7 @@ class InteractionMixin:
         target = self._target(env, schedule, now)
         if not target:
             return None
-        source = self._cached_schedule(env["persona"], target["date"], now)
+        source = self._schedule_for(env["persona"], target["date"], now)
         slot = self._effective_slot(env, source or schedule, target["slot"], now)
         change = slot.get("adaptive")
         pending = self.adjustments.get(env["umo"], {})
@@ -201,7 +213,7 @@ class InteractionMixin:
         if slot.get("adaptive"):
             instruction += "当前是有限的联系调整；继续回应用户，睡前带些自然倦意，不要突然宣布已经睡着。不能承诺无限陪聊，调整截止后恢复原安排。"
         pending = self.adjustments.get(env["umo"], {})
-        pending_source = self._cached_schedule(env["persona"], pending.get("date", ""), now)
+        pending_source = self._schedule_for(env["persona"], pending.get("date", ""), now)
         if (self.store.settings["adaptive_enabled"] and pending.get("cid") == env["cid"]
                 and pending.get("persona_key") == env["persona"]["key"] and now.timestamp() < pending.get("starts_at", 0)):
             if pending_source and (not pending.get("source_fingerprint") or digest(pending_source) == pending["source_fingerprint"]):
@@ -263,7 +275,7 @@ class InteractionMixin:
             record = self.store.data["personas"].get(env["persona"]["id"], {})
             current_profile = record.get("profile")
             check = datetime.now(ZoneInfo((current_profile or profile)["timezone"]))
-            plan = self._cached_schedule(env["persona"], check.date().isoformat(), check)
+            plan = self._schedule_for(env["persona"], check.date().isoformat(), check)
             latest = self._notice_target(env, plan, check) if plan else None
             # minutes_until changes continuously, compare the stable identity.
             if (not current or current["cid"] != env["cid"] or current["persona"]["key"] != env["persona"]["key"]

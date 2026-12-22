@@ -94,6 +94,24 @@ def field(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+def preset_dialogs(persona) -> list[dict]:
+    """The persona's sample dialogue as plain messages, as AstrBot itself uses it.
+
+    Resolved personas carry finished rows, database records alternating texts.
+    AstrBot drops the whole dialogue when it does not consist of pairs.
+    """
+    rows = field(persona, "_begin_dialogs_processed")
+    if isinstance(rows, list) and rows:
+        rows = [(field(row, "role"), field(row, "content")) for row in rows]
+    else:
+        texts = field(persona, "begin_dialogs")
+        texts = texts if isinstance(texts, list) and len(texts) % 2 == 0 else []
+        rows = [("assistant" if index % 2 else "user", value) for index, value in enumerate(texts)]
+    if any(role not in {"user", "assistant"} or not isinstance(content, str) for role, content in rows):
+        return []
+    return [{"role": role, "content": content} for role, content in rows]
+
+
 def _spoken_text(content) -> str:
     """Visible text of one stored message; media is only marked, never resent."""
     if isinstance(content, str):

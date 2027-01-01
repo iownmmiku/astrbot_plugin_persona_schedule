@@ -61,7 +61,8 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.calls.clear()
         await self.plugin.tick()
         await self.drain()
-        self.assertEqual(len(self.ctx.calls), 1)
+        # On January 1 the new annual calendar is also missing.
+        self.assertEqual(len(self.ctx.calls), 2 if yesterday[:4] != self.day[:4] else 1)
         self.assertIn(self.day, self.plugin.store.data['personas']['traveler']['days'])
 
     async def test_auto_off_does_not_generate_even_for_known_sessions(self):

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from astrbot.api import logger
 
-from .core import (NAME, active_events, active_rows, allowed, field, maybe_await, minute, release_rows, slot_at, slow_bounds, validate_events,
+from .core import (NAME, active_events, active_rows, allowed, digest, field, maybe_await, minute, release_rows, slot_at, slow_bounds, validate_events,
                    validate_profile, validate_settings, validate_slots)
 from .diary_context import material_summary, prune_materials, select_materials
 from .generator import is_chat_provider
@@ -227,11 +227,13 @@ class WebMixin:
             sessions.setdefault(umo, dict(row))
         settings = copy.deepcopy(self.store.settings)
         settings["has_tavily_api_key"] = bool(settings.pop("tavily_api_key"))
-        queues = [{"umo": u, "count": len(q["messages"]), "dropped": q["dropped"], "expired": q.get("expired", 0), "due": q["due"],
+        batches = [("", u, q) for u, q in self.store.data["queues"].items()]
+        batches.extend((key, q["umo"], q) for key, q in self.store.reviews.items())
+        queues = [{"umo": u, "review": key, "revision": digest(q["messages"]), "cid": q["cid"], "count": len(q["messages"]), "dropped": q["dropped"], "expired": q.get("expired", 0), "due": q["due"],
                    "persona_id": next((pid for pid, record in self.store.data["personas"].items() if record["key"] == q["persona_key"]), ""),
                    "send_status": self.health.get(u, {}).get("status", "unverified"),
                    "held": len(q["messages"]) - len(active_rows(q)), "held_reason": q.get("held_reason", ""),
-                   "delivery": q["delivery"], "reason": q["reason"]} for u, q in self.store.data["queues"].items()]
+                   "delivery": q["delivery"], "reason": q["reason"]} for key, u, q in batches]
         return {"settings": settings, "personas": options, "sessions": list(sessions.values()),
                 "model_runtime": self.generator.runtime.snapshot(), "storage_metrics": self.store.storage_metrics(),
                 "adaptation_log": [{k: v for k, v in row.items() if k not in {"persona_key", "source_slot"}}
@@ -491,13 +493,42 @@ class WebMixin:
 
     async def web_queue(self, payload):
         umo, action = str(payload.get("umo", "")), payload.get("action")
+        key = str(payload.get("review", ""))
+        queues = self.store.data["queues"]
+        env = await self.environment(umo) if key and action == "retry" else None
+        self.store.prune_expired(time.time(), umo)
+        queue = self.store.reviews.get(key) if key else queues.get(umo)
+        if not queue or (key and queue["umo"] != umo):
+            raise ValueError("队列不存在")
+        if queue["delivery"] == "sending":
+            raise ValueError("正在发送，请稍后再试")
+        if "revision" in payload and payload["revision"] != digest(queue["messages"]):
+            raise ValueError("留言已变化，请刷新后重新核对")
+        held = [row for row in queue["messages"] if row.get("held")]
+        mixed = held and active_rows(queue)
+        scope = payload.get("scope")
+        if mixed and scope not in ("held", "active"):
+            raise ValueError("请选择待核对或待回复留言")
         if action == "clear":
-            self.store.data["queues"].pop(umo, None)
+            if key:
+                del self.store.reviews[key]
+            elif mixed:
+                rows = held if scope == "held" else active_rows(queue)
+                self.store.finish_batch(umo, {row["id"] for row in rows})
+                return {"saved": True}
+            else:
+                del queues[umo]
         elif action == "retry":
-            queue = self.store.data["queues"].get(umo)
-            if queue is None:
-                raise ValueError("队列不存在")
-            release_rows(queue)
+            if key:
+                if not env or env["cid"] != queue["cid"] or env["persona"]["key"] != queue["persona_key"]:
+                    raise ValueError("请先切回原对话和原人设")
+                if umo in queues:
+                    raise ValueError("请先处理当前队列，再单独重试旧留言")
+                queues[umo] = self.store.reviews.pop(key)
+            if mixed and scope == "held":
+                raise ValueError("请等新留言补回后，再单独重试待核对留言")
+            if not mixed:
+                release_rows(queue)
             queue.update(delivery="pending", due=time.time(), retry_after=0, reason="")
             self.failures.pop(umo, None)
         else:

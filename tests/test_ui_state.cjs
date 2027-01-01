@@ -570,3 +570,12 @@ test('a queue with held messages shows them next to the new batch', () => {
   assert.equal(held.split('请核对是否送达').length,2);
   assert.doesNotMatch(held,/其中/);
 });
+
+test('held and pending messages have independent queue controls',()=>{
+  const h=harness();
+  const html=h.run(`state.queues=[{umo:'chat',delivery:'pending',count:3,held:1,revision:'abc',due:1}];
+    renderQueues(); $('queue-list').innerHTML`);
+  assert.match(html,/data-scope="held"/);
+  assert.match(html,/data-scope="active"/);
+  assert.equal(html.match(/data-revision="abc"/g).length,2);
+});

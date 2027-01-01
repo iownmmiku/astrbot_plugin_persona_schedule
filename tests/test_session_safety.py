@@ -1,6 +1,7 @@
 """One failed send, a persona edit or a stray event must not cost messages or hand-made plans."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import sys
@@ -72,6 +73,99 @@ class HeldBatchTests(SessionCase):
         await self.tick()
         self.ctx.send_error = False
         self.assertEqual(self.queue["delivery"], "uncertain")
+
+    async def test_review_survives_switch_and_only_retries_in_original_chat(self):
+        await self.fail_one_send()
+        self.ctx.conversation_manager.cid = "conv-2"
+        self.plugin.store.enqueue(UMO, "conv-2", self.persona["key"], "u", "新", time.time(), time.time(), "busy")
+        rows = (await self.plugin.web_state({}))["queues"]
+        review = next(row for row in rows if row["review"])
+        self.assertEqual(review["cid"], "conv-1")
+        request = dict(review, action="retry")
+        with self.assertRaisesRegex(ValueError, "切回"):
+            await self.plugin.web_queue(request)
+        self.assertEqual(self.queue["messages"][0]["text"], "新")
+        self.assertIn(review["review"], Store(self.temp.name).reviews)
+        await self.plugin.web_queue({"umo": UMO, "action": "clear"})
+        self.ctx.conversation_manager.cid = "conv-1"
+        await self.plugin.web_queue(request)
+        await self.tick()
+        self.assertEqual(self.last_batch(), ["第一条"])
+        self.assertFalse(self.plugin.store.reviews)
+
+    async def test_clear_held_preserves_new_and_rejects_stale_page(self):
+        await self.fail_one_send()
+        stale = (await self.plugin.web_state({}))["queues"][0]
+        self.plan("busy")
+        await self.say("新")
+        with self.assertRaisesRegex(ValueError, "刷新"):
+            await self.plugin.web_queue(dict(stale, action="clear"))
+        await self.plugin.web_queue({"umo": UMO, "action": "clear", "scope": "held"})
+        self.assertEqual([row["text"] for row in self.queue["messages"]], ["新"])
+
+    async def test_queue_limit_does_not_evict_held_rows(self):
+        await self.fail_one_send()
+        store = self.plugin.store
+        store.settings["queue_limit"] = 5
+        for i in range(7):
+            store.enqueue(UMO, "conv-1", self.persona["key"], "u", str(i), time.time(), time.time(), "busy")
+        self.assertTrue(self.queue["messages"][0]["held"])
+        self.assertEqual(self.queue["dropped"], 2)
+        self.assertEqual(len(self.queue["messages"]), 6)
+
+    async def test_session_ai_off_blocks_proactive_before_generation(self):
+        self.plan("free")
+        await self.say("你好")
+        p = self.plugin
+        p.store.settings.update(proactive_enabled=True, proactive_sessions=[UMO])
+        p.dialogue[UMO]["last_inbound"] = time.time() - 86400
+        p.store.data["proactive"] = {UMO: {"date": self.day, "sent": 0, "times": [time.time() - 1]}}
+        module = types.ModuleType("astrbot.core.star.session_llm_manager")
+        module.SessionServiceManager = types.SimpleNamespace(is_llm_enabled_for_session=AsyncMock(return_value=False))
+        with patch.dict(sys.modules, {"astrbot.core": types.ModuleType("astrbot.core"),
+                                      "astrbot.core.star": types.ModuleType("astrbot.core.star"),
+                                      "astrbot.core.star.session_llm_manager": module}), patch.object(p.generator, "proactive") as generate:
+            p._schedule_proactive(time.time())
+            await p.proactive_tasks[UMO]
+            module.SessionServiceManager.is_llm_enabled_for_session.assert_awaited_once_with(UMO)
+            generate.assert_not_called()
+        self.assertFalse(self.ctx.sent)
+
+    async def test_review_expires_without_touching_new_queue(self):
+        await self.fail_one_send()
+        store = self.plugin.store
+        self.queue["messages"][0]["at"] = 1
+        store.enqueue(UMO, "conv-2", self.persona["key"], "u", "新", time.time(), time.time(), "busy")
+        self.assertEqual(store.prune_expired(time.time()), 1)
+        self.assertFalse(store.reviews)
+        self.assertEqual(len(self.queue["messages"]), 1)
+
+    async def test_tomorrow_uses_background_budget_and_slots(self):
+        p = self.plugin
+        runtime = p.generator.runtime
+        usage = p.store.data["model_usage"]["days"][runtime._date()]
+        p.store.settings.update(daily_background_call_limit=1, auto_schedule_enabled=False)
+        usage["background_calls"] = 1
+        tomorrow = (date.fromisoformat(self.day) + timedelta(days=1)).isoformat()
+        self.ctx.calls.clear()
+        p._prepare_next_day(self.persona, UMO, tomorrow)
+        await p.plan_tasks["traveler"]
+        self.assertFalse(self.ctx.calls)
+        self.assertNotIn(tomorrow, self.record["days"])
+        p.failures.clear()
+        p.store.settings["daily_background_call_limit"] = 0
+        async with runtime.limiter.slot(background=True), runtime.limiter.slot(background=True):
+            p._prepare_next_day(self.persona, UMO, tomorrow)
+            for _ in range(20):
+                await asyncio.sleep(0)
+                if runtime.limiter.waiters:
+                    break
+            self.assertTrue(runtime.limiter.waiters)
+            self.assertTrue(runtime.limiter.waiters[0]["background"])
+            self.assertFalse(self.ctx.calls)
+        await p.plan_tasks["traveler"]
+        self.assertIn(tomorrow, self.record["days"])
+        self.assertGreater(p.store.data["model_usage"]["days"][runtime._date()]["background_calls"], 1)
 
     async def test_chat_continues_after_an_uncertain_send(self):
         await self.fail_one_send()

@@ -55,7 +55,10 @@ def _validate_state(data):
     for key in ("personas", "sessions", "queues"):
         if any(not isinstance(value, dict) for value in data[key].values()):
             raise ValueError("备份记录格式无效")
-    for queue in data["queues"].values():
+    reviews = data.get("queue_reviews", {})
+    if not isinstance(reviews, dict) or any(not isinstance(q, dict) or not q.get("umo") for q in reviews.values()):
+        raise ValueError("待核对留言格式无效")
+    for queue in (*data["queues"].values(), *reviews.values()):
         if not isinstance(queue.get("messages"), list) or any(not isinstance(row, dict) for row in queue["messages"]):
             raise ValueError("备份留言格式无效")
     if not isinstance(data.get("logs", []), list) or not isinstance(data.get("diaries", {}), dict):

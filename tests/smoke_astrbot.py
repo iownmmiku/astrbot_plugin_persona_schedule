@@ -625,6 +625,9 @@ async def run_smoke(isolation: Path):
         rule = {"title":"旅人的跨年纪念", "calendar":"fictional", "mapping":"设定霜月末日映射公历12月31日",
             "month":12, "day":31, "duration_days":3, "kind":"anniversary"}
         await request_api("recurrences-save", "POST", {"persona_id":persona["id"], "rules":[rule]})
+        # Dec 31 through Jan 2: the new recurrence can invalidate either generated fixture.
+        await plugin.ensure(persona, umo, yesterday)
+        await plugin.ensure(persona, umo, day)
         recurring = await request_api("recurrences", payload={"persona_id":persona["id"], "year":"2028"})
         assert any(e["start"] == "2027-12-31" and e["end"] == "2028-01-02" for e in recurring["events"])
         checks.append("real recurring-rule endpoints retain fictional mapping and cross-year occurrence dates")

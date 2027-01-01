@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from astrbot.api.event import MessageChain
 
+from .reply_scope import ai_enabled
 from .adaptive import create_adjustment, effective_activity, policy_kind, target_activity
 from .core import digest, field, recent_dialogue
 
@@ -72,7 +73,7 @@ class InteractionMixin:
 
         async def run():
             try:
-                await self.ensure(persona, umo, day)
+                await self.ensure(persona, umo, day, background=True)
             except Exception as exc:
                 # Tomorrow is optional preparation. Its failure must not
                 # disable today's valid busy plan.
@@ -262,6 +263,8 @@ class InteractionMixin:
             return
         if meta["notices"].get(target["token"], {}).get("retry_at", 0) > now.timestamp():
             return
+        if not await ai_enabled(self._config(umo), umo):
+            return
         inbound = meta["last_inbound"]
         status = {"status": "generating", "at": now.timestamp()}
         meta["notices"][target["token"]] = status
@@ -279,6 +282,7 @@ class InteractionMixin:
             latest = self._notice_target(env, plan, check) if plan else None
             # minutes_until changes continuously, compare the stable identity.
             if (not current or current["cid"] != env["cid"] or current["persona"]["key"] != env["persona"]["key"]
+                    or not await ai_enabled(self._config(umo), umo)
                     or not self.store.settings["transition_notice_enabled"] or not allowed(self.store.settings, umo)
                     or meta["last_inbound"] != inbound or not latest or latest["token"] != target["token"]
                     or latest["starts_at"] != target["starts_at"] or self._waiting_queue(env)):

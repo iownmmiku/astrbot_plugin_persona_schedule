@@ -625,10 +625,22 @@ class Store:
         self.data["logs"] = self.data["logs"][-150:]
         self.save_soon() if defer else self.save()
 
+    @property
+    def reviews(self):
+        return self.data.setdefault("queue_reviews", {})
+
+    def _archive_held(self, umo, queue):
+        held = [row for row in queue["messages"] if row.get("held")]
+        if held:
+            review = dict(queue, umo=umo, messages=held, created_at=min(row["at"] for row in held))
+            settle_queue(review)
+            self.reviews[uuid.uuid4().hex] = review
+
     def enqueue(self, umo, cid, persona_key, title, message, now, due, state, activity=""):
         queue = self.data["queues"].get(umo)
         if queue and (queue["cid"] != cid or queue["persona_key"] != persona_key):
-            self.log("会话切换后清除了原角色的待回复消息")
+            self._archive_held(umo, queue)
+            self.log("会话切换后已单独保留待核对留言，其余旧留言已清除", defer=True)
             queue = None
         if queue is None:
             queue = {"cid": cid, "persona_key": persona_key, "created_at": now,
@@ -646,9 +658,10 @@ class Store:
                                   "text": message[:4000], "activity": activity[:200], "status": state})
         if queue["delivery"] != "sending" and queue["delivery"] != "pending":
             settle_queue(queue)
-        excess = max(0, len(queue["messages"]) - self.settings["queue_limit"])
+        excess = max(0, len(active_rows(queue)) - self.settings["queue_limit"])
         if excess:
-            queue["messages"] = queue["messages"][excess:]
+            discard = {row["id"] for row in active_rows(queue)[:excess]}
+            queue["messages"] = [row for row in queue["messages"] if row["id"] not in discard]
             queue["dropped"] += excess
         queue["created_at"] = min(row["at"] for row in queue["messages"])
         self.save()
@@ -662,10 +675,12 @@ class Store:
         messages from queues which become empty and are removed.
         """
         cutoff = now - self.settings["queue_expire_hours"] * 3600
-        targets = list(self.data["queues"]) if umo is None else [umo]
+        queues = self.data["queues"]
+        targets = [(queues, key) for key in queues if umo is None or key == umo]
+        targets.extend((self.reviews, key) for key, q in self.reviews.items() if umo is None or q["umo"] == umo)
         total, changed = 0, False
-        for origin in targets:
-            queue = self.data["queues"].get(origin)
+        for collection, origin in targets:
+            queue = collection.get(origin)
             if queue is None or queue["delivery"] == "sending":
                 continue
             messages = queue["messages"]
@@ -677,7 +692,7 @@ class Store:
                 queue["messages"] = remaining
                 changed = True
             if not remaining:
-                self.data["queues"].pop(origin, None)
+                collection.pop(origin, None)
                 changed = True
                 continue
             if expired and queue["delivery"] == "pending" and not active_rows(queue):

@@ -55,7 +55,7 @@ def history_length(conversation):
     return len(history) if isinstance(history, list) else None
 
 
-@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.15")
+@register(NAME, "iownmmiku", "按人设生成生活日程、活动、日记和合并补回消息", "0.3.16")
 class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin, WorkbenchMixin, InteractionMixin, Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -272,10 +272,10 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         self.store.log(f"{pid} 还没有今天的日程，已转入后台生成；{meanwhile}", defer=True)
         self.plan_tasks[pid] = self._spawn(run(), "schedule-chat-plan-" + digest(pid))
 
-    async def ensure(self, persona, umo="", day="", *, force="", progress=None, automatic=False):
+    async def ensure(self, persona, umo="", day="", *, force="", progress=None, automatic=False, background=False):
         if progress:
             progress("waiting", 5, "等待角色档案生成锁")
-        with self.generator.task_scope("schedule", background=automatic):
+        with self.generator.task_scope("schedule", background=automatic or background):
             return await self._ensure_plan(persona, umo, day, force=force, progress=progress, automatic=automatic)
 
     async def _ensure_plan(self, persona, umo="", day="", *, force="", progress=None, automatic=False):
@@ -1108,7 +1108,7 @@ class PersonaSchedule(ProactiveMixin, WebMixin, MaintenanceMixin, IncidentMixin,
         self.store.flush()
         if now - getattr(self, "_media_swept_at", 0) >= 600:
             self._media_swept_at = now
-            sweep_media(self.media_dir, self.store.data["queues"], now)
+            sweep_media(self.media_dir, {**self.store.data["queues"], **self.store.reviews}, now)
         self._prune_runtime(now)
         self._schedule_incidents(now)
         if not self.store.settings["enabled"]:

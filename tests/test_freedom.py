@@ -141,6 +141,35 @@ class PluginFreedomTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.store.data["proactive"] = {UMO: {"date": self.day, "sent": 0, "last_at": 0,
                                                      "times": [time.time() - 1]}}
 
+    async def test_proactive_rechecks_list_and_ai_after_generation(self):
+        await self.enable_proactive()
+        async def revoke(*args):
+            await self.plugin.web_settings({"proactive_sessions": []})
+            return "撤销后不能发"
+        self.plugin.generator.proactive = revoke
+        self.plugin._schedule_proactive(time.time())
+        await self.plugin.proactive_tasks[UMO]
+        self.assertEqual(self.plugin.store.settings["proactive_sessions"], [])
+        self.assertFalse(self.ctx.sent)
+
+        await self.enable_proactive()
+        async def disable(*args):
+            self.ctx.get_config = lambda umo: {"provider_settings": {"enable": False}}
+            return "关闭后不能发"
+        self.plugin.generator.proactive = disable
+        self.plugin._schedule_proactive(time.time())
+        await self.plugin.proactive_tasks[UMO]
+        self.assertFalse(self.ctx.sent)
+
+    async def test_proactive_skips_generation_when_ai_off(self):
+        await self.enable_proactive()
+        self.ctx.get_config = lambda umo: {"provider_settings": {"enable": False}}
+        with patch.object(self.plugin.generator, "proactive") as generate:
+            self.plugin._schedule_proactive(time.time())
+            await self.plugin.proactive_tasks[UMO]
+            generate.assert_not_called()
+        self.assertFalse(self.ctx.sent)
+
     async def test_proactive_sends_once_and_records_history(self):
         await self.enable_proactive()
         self.ctx.sent.clear()

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from astrbot.api.event import MessageChain
 
+from .reply_scope import ai_enabled
 from .adaptive import policy_kind
 from .core import allowed, digest, minute, slot_at
 
@@ -79,12 +80,12 @@ class ProactiveMixin:
         return bool(plan["times"]) and plan["times"][0] <= now
 
     async def _proactive_send(self, umo, session):
-        settings, plan = self.store.settings, self._proactive_plans()[umo]
+        plan = self._proactive_plans()[umo]
         plan["times"].pop(0)  # One chance per planned time; failures never retry it.
         self.store.save()
         try:
             env = await self.environment(umo, session.get("platform", ""))
-            if not env or not env["cid"]:
+            if not env or not env["cid"] or not await ai_enabled(self._config(umo), umo):
                 return
             reason = self._proactive_blocked(env, plan)
             if reason:
@@ -98,7 +99,7 @@ class ProactiveMixin:
                 message = await self.generator.proactive(env["persona"], schedule, slot, umo, self._history(env))
             current = await self.environment(umo, session.get("platform", ""))
             if (not current or (current["cid"], current["persona"]["key"]) != (env["cid"], env["persona"]["key"])
-                    or not self.store.settings.get("proactive_enabled") or umo not in settings.get("proactive_sessions", [])
+                    or not await ai_enabled(self._config(umo), umo)
                     or self._proactive_blocked(current, plan)):
                 return
             accepted = await self.context.send_message(umo, MessageChain().message(message))
@@ -123,7 +124,8 @@ class ProactiveMixin:
     def _proactive_blocked(self, env, plan):
         """Return why a planned message should be skipped right now, or ''."""
         settings, umo = self.store.settings, env["umo"]
-        if not settings.get("enabled") or not settings.get("proactive_enabled") or not allowed(settings, umo):
+        if (not settings.get("enabled") or not settings.get("proactive_enabled")
+                or umo not in settings.get("proactive_sessions", []) or not allowed(settings, umo)):
             return "disabled"
         if self._waiting_queue(env):
             return "queued"
